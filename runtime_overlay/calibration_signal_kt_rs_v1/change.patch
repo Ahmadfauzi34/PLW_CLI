@@ -1,7 +1,12 @@
 diff --git a/core/shared_graph.py b/core/shared_graph.py
 --- a/core/shared_graph.py
 +++ b/core/shared_graph.py
-@@ -45,6 +45,7 @@
+@@ -41,10 +41,12 @@
+     candidate_targets as _candidate_targets,
+     classify_js_import_nature as classify_import_nature,
+     has_cli_shebang as _has_cli_shebang,
++    is_kotlin_test_resource_path as _is_kotlin_test_resource_path,
+     is_source_file as _is_source_file,
      is_tool_config_file as _is_tool_config_file,
      kotlin_aidl_fqns as _kotlin_aidl_fqns,
      kotlin_class_members as _kotlin_class_members,
@@ -9,7 +14,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
      kotlin_constructor_property_types as _kotlin_constructor_property_types,
      kotlin_extension_declarations as _kotlin_extension_declarations,
      kotlin_is_generated_import as _kotlin_is_generated,
-@@ -67,9 +68,12 @@
+@@ -67,9 +69,12 @@
      python_module_candidates,
      resolve_relative_import_path as _resolve_import_path,
      rust_cargo_bin_exe_refs as _rust_cargo_bin_exe_refs,
@@ -22,7 +27,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
      rust_manifest_entrypoints as _rust_manifest_entrypoints,
      rust_module_path_of as _rust_module_path_of,
      rust_pub_reexports as _rust_pub_reexports,
-@@ -320,7 +324,13 @@
+@@ -320,7 +325,13 @@
      base = os.path.basename(file_path)
      if base in ("tests.rs", "test.rs"):
          return True
@@ -37,7 +42,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
          return True
      if base.endswith(".py") and (base.startswith("test_") or base.endswith("_test.py")):
          return True
-@@ -770,18 +780,20 @@
+@@ -770,18 +781,20 @@
      return dict(sorted(discovered.items()))
  
  
@@ -68,7 +73,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
          fs_dir = os.path.abspath(directory) if directory else os.getcwd()
          manifest = os.path.join(fs_dir, "Cargo.toml")
          if os.path.isfile(manifest):
-@@ -789,20 +801,41 @@
+@@ -789,20 +802,41 @@
                  with open(manifest, encoding="utf-8", errors="ignore") as f:
                      text = f.read()
              except OSError:
@@ -118,7 +123,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
  @dataclass
  class _KotlinCorpusIndex:
      packages: Set[str]
-@@ -815,6 +848,7 @@
+@@ -815,6 +849,7 @@
      same_pkg_index: Dict[str, List[Tuple[str, str, str]]]
      stripped_map: Dict[str, str]
      aidl_fqns: Set[str]
@@ -126,7 +131,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
      # (package, receiver, member) -> owner file, unique owner only.
      ext_index: Dict[Tuple[str, str, str], str]
      # Property name -> set of declared base types, per package and global.
-@@ -842,6 +876,9 @@
+@@ -842,6 +877,9 @@
      module_decls: Dict[Tuple[str, Tuple[str, ...]], Set[str]]
      prod_body_tokens: Dict[str, Set[str]]
      bin_cache: Dict[str, Dict[str, str]]
@@ -136,23 +141,16 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
  
  
  @dataclass
-@@ -935,7 +972,14 @@
+@@ -931,6 +969,8 @@
+         if not _fp.endswith(".kt"):
+             continue
+         has_kotlin = True
++        if _is_kotlin_test_resource_path(_fp):
++            continue
+         _content = file_map.get(_fp, "")
          _pkg = _kotlin_package_of(_content)
          if not _pkg:
-             continue
--        kotlin_packages.add(_pkg)
-+        _norm_fp_lower = ("/" + _fp.replace("\\", "/").lstrip("/")).lower()
-+        _is_resource_stub = (
-+            "/src/test/resources/" in _norm_fp_lower
-+            or "/src/androidtest/resources/" in _norm_fp_lower
-+            or "/test/resources/" in _norm_fp_lower
-+        )
-+        if not _is_resource_stub:
-+            kotlin_packages.add(_pkg)
-         kotlin_file_packages[_fp] = _pkg
-         _root = _kotlin_source_root(_fp, _pkg)
-         if _root and _root not in kotlin_roots:
-@@ -997,6 +1041,7 @@
+@@ -997,6 +1037,7 @@
      # returns collapse to None (member exists, return unknown).
      kotlin_member_index: Dict[Tuple[str, str, str], Optional[str]] = {}
      _member_global_owner: Dict[Tuple[str, str], str] = {}
@@ -160,7 +158,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
      _member_global_multi: Set[Tuple[str, str]] = set()
      for (_pkg, _t, _m), _owners in kotlin_member_raw.items():
          _known = {_r for _r in _owners.values() if _r is not None}
-@@ -1009,24 +1054,22 @@
+@@ -1009,24 +1050,22 @@
                  continue
              if _gkey in _member_global_owner and _member_global_owner[_gkey] != _fp:
                  del _member_global_owner[_gkey]
@@ -197,7 +195,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
  
      return _KotlinCorpusIndex(
          packages=kotlin_packages,
-@@ -1037,6 +1080,7 @@
+@@ -1037,6 +1076,7 @@
          same_pkg_index=kotlin_same_pkg_index,
          stripped_map=kotlin_stripped_map,
          aidl_fqns=aidl_fqns,
@@ -205,7 +203,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
          ext_index=kotlin_ext_index,
          prop_types_pkg=kotlin_prop_types_pkg,
          prop_types_global=kotlin_prop_types_global,
-@@ -1079,6 +1123,36 @@
+@@ -1079,6 +1119,36 @@
      return None
  
  
@@ -242,7 +240,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
  def _build_rust_index(
      all_files: List[str],
      file_map: Dict[str, str],
-@@ -1089,10 +1163,12 @@
+@@ -1089,10 +1159,12 @@
      rust_symbol_index: Dict[Tuple[str, Tuple[str, ...], str], str] = {}
      rust_top_modules: Dict[str, Set[str]] = {}
      rust_package_lib: Dict[str, str] = {}
@@ -255,7 +253,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
  
      for _fp in all_files:
          if not _fp.endswith(".rs"):
-@@ -1109,16 +1185,31 @@
+@@ -1109,16 +1181,31 @@
          rust_prod_body_tokens[_fp] = set(_RUST_IDENT_TOKEN_REGEX.findall(_clean_prod))
          for _name in _decls:
              rust_symbol_index.setdefault((_root, _modpath, _name), _fp)
@@ -288,7 +286,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
          items: List[Tuple[str, Tuple[str, ...], str, Optional[str], bool]],
      ) -> None:
          for _ in range(6):
-@@ -1126,6 +1217,12 @@
+@@ -1126,6 +1213,12 @@
              by_module: Dict[Tuple[str, Tuple[str, ...]], List[Tuple[str, str]]] = {}
              for (_r, _m, _sym), _def_fp in target_index.items():
                  by_module.setdefault((_r, _m), []).append((_sym, _def_fp))
@@ -301,7 +299,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
  
              for own_root, own_mod, raw_path, alias, wildcard in items:
                  resolved = _resolve_rust_reexport_path(
-@@ -1139,6 +1236,9 @@
+@@ -1139,6 +1232,9 @@
                  if resolved is None:
                      continue
                  target_root, base, rest = resolved
@@ -311,7 +309,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
                  if wildcard:
                      src_mod = base + tuple(rest)
                      for _sym, _def_fp in by_module.get((target_root, src_mod), ()):
-@@ -1146,18 +1246,36 @@
+@@ -1146,18 +1242,36 @@
                          if key not in target_index:
                              target_index[key] = _def_fp
                              changed = True
@@ -349,7 +347,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
                  if src_fp and exported_name:
                      key = (own_root, own_mod, exported_name)
                      if key not in target_index:
-@@ -1166,13 +1284,15 @@
+@@ -1166,13 +1280,15 @@
              if not changed:
                  break
  
@@ -368,7 +366,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
  
      rust_module_decls: Dict[Tuple[str, Tuple[str, ...]], Set[str]] = {}
      for (_r, _m, _sym), _def_fp in rust_symbol_index.items():
-@@ -1189,6 +1309,9 @@
+@@ -1189,6 +1305,9 @@
          module_decls=rust_module_decls,
          prod_body_tokens=rust_prod_body_tokens,
          bin_cache={},
@@ -378,7 +376,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
      )
  
  
-@@ -1393,6 +1516,18 @@
+@@ -1393,6 +1512,18 @@
              "raw_import": raw_import,
              "reason": "kotlin_aidl_generated",
          })
@@ -397,7 +395,18 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
      elif _kotlin_is_internal(raw_import, state.kotlin_index.packages):
          state.unresolved_imports.append({
              "importer": fp,
-@@ -1513,19 +1648,27 @@
+@@ -1509,23 +1640,38 @@
+         base = own_mod
+         rest = segs
+         own_package = True
++    elif own_mod and segs[0] in state.rust_index.external_deps.get(own_root, set()):
++        state.external_imports.append({
++            "importer": fp,
++            "raw_import": raw_import,
++            "reason": "rust_external",
++        })
++        return
+     else:
          base = ()
          rest = segs
  
@@ -433,7 +442,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
              )
      if matched == fp:
          return
-@@ -1535,7 +1678,7 @@
+@@ -1535,7 +1681,7 @@
          else:
              state.non_cfg_test_targets.add(matched)
              if item.get("wildcard"):
@@ -442,7 +451,7 @@ diff --git a/core/shared_graph.py b/core/shared_graph.py
                  tgt_decls = state.rust_index.module_decls.get(tgt_mod) or state.rust_index.file_decls.get(matched, set())
                  src_tokens = state.rust_index.prod_body_tokens.get(fp, set())
                  used_syms = tgt_decls & src_tokens
-@@ -1550,6 +1693,16 @@
+@@ -1550,6 +1696,16 @@
                  elif is_parent_child_wild:
                      usages = ["rust_facade_reexport"]
          _record_resolved_edge(state, fp, matched, nature, usages, resolved_targets)
@@ -557,7 +566,7 @@ diff --git a/core/simplification/adjudication.py b/core/simplification/adjudicat
 diff --git a/core/simplification/brace_frontend.py b/core/simplification/brace_frontend.py
 --- a/core/simplification/brace_frontend.py
 +++ b/core/simplification/brace_frontend.py
-@@ -404,6 +404,100 @@
+@@ -404,6 +404,109 @@
      return None, -1
  
  
@@ -584,7 +593,7 @@ diff --git a/core/simplification/brace_frontend.py b/core/simplification/brace_f
 +            if ch == "<":
 +                angle += 1
 +            elif ch == ">":
-+                if angle > 0:
++                if angle > 0 and (idx == 0 or masked[idx - 1] not in ("-", "=")):
 +                    angle -= 1
 +            elif ch == "(":
 +                paren += 1
@@ -651,6 +660,15 @@ diff --git a/core/simplification/brace_frontend.py b/core/simplification/brace_f
 +            path_name = head_match.group(1)
 +            attrs.add(path_name)
 +            attrs.add(path_name.rsplit("::", 1)[-1])
++            if path_name == "unsafe":
++                unsafe_inner = re.match(
++                    r"unsafe\s*\(\s*([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)",
++                    inner,
++                )
++                if unsafe_inner:
++                    u_path = unsafe_inner.group(1)
++                    attrs.add(u_path)
++                    attrs.add(u_path.rsplit("::", 1)[-1])
 +        idx = start - 1
 +    return attrs
 +
@@ -658,7 +676,7 @@ diff --git a/core/simplification/brace_frontend.py b/core/simplification/brace_f
  def _rs_function_records(*, sources: List[Tuple[str, str, str]]) -> List[Dict[str, Any]]:
      """Discover conservative block-bodied Rust functions and methods.
  
-@@ -415,7 +509,7 @@
+@@ -415,7 +518,7 @@
      seen: set[Tuple[str, int]] = set()
      declaration = re.compile(
          r"(?P<pub>\bpub(?:\s*\([^)]*\))?\s+)?"
@@ -667,7 +685,7 @@ diff --git a/core/simplification/brace_frontend.py b/core/simplification/brace_f
          r"\bfn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^;{}()]*>)?\s*\("
      )
      macro_def = re.compile(r"\bmacro_rules!\s*[A-Za-z_][A-Za-z0-9_]*\s*\{")
-@@ -426,6 +520,7 @@
+@@ -426,6 +529,7 @@
              macro_close = _matching_js_brace(masked, macro_open)
              if macro_close >= 0:
                  macro_spans.append((macro_open, macro_close))
@@ -675,7 +693,7 @@ diff --git a/core/simplification/brace_frontend.py b/core/simplification/brace_f
          for match in declaration.finditer(masked):
              if any(start <= match.start() <= end for start, end in macro_spans):
                  continue
-@@ -444,13 +539,23 @@
+@@ -444,13 +548,23 @@
              name = match.group("name")
              exported = bool(match.group("pub"))
              mods = match.group("mods") or ""
@@ -700,7 +718,7 @@ diff --git a/core/simplification/brace_frontend.py b/core/simplification/brace_f
                  "async": "async" in mods.split(), "form": "function",
                  "expr_start": -1, "expr_end": -1,
              })
-@@ -720,6 +825,9 @@
+@@ -720,6 +834,9 @@
                  or "/src/commontest/" in norm_file
              ):
                  continue
@@ -710,7 +728,7 @@ diff --git a/core/simplification/brace_frontend.py b/core/simplification/brace_f
          forward_params = [p for p in params if p != "self"]
          callee: Optional[str] = None
          if fn["form"] == "expression":
-@@ -775,7 +883,7 @@
+@@ -775,7 +892,7 @@
              )
          if not callee or callee.split(".")[-1] == fn["name"]:
              continue
@@ -744,7 +762,7 @@ diff --git a/core/simplification_analyzer.py b/core/simplification_analyzer.py
 diff --git a/language_semantics.py b/language_semantics.py
 --- a/language_semantics.py
 +++ b/language_semantics.py
-@@ -1188,61 +1188,116 @@
+@@ -1188,61 +1188,131 @@
      return candidates
  
  
@@ -771,11 +789,24 @@ diff --git a/language_semantics.py b/language_semantics.py
      return any(".".join(parts[:k]) in pkg_set for k in range(1, len(parts)))
  
  
++_KOTLIN_TEST_RESOURCE_PATH_RE = re.compile(
++    r"/(?:src/)?(?:test|androidtest)/resources/", re.IGNORECASE
++)
++
++
++def is_kotlin_test_resource_path(path: str) -> bool:
++    """True for lint/test fixture files under `/(src/)?(test|androidTest)/resources/`."""
++    norm = "/" + path.replace("\\", "/").lstrip("/")
++    return bool(_KOTLIN_TEST_RESOURCE_PATH_RE.search(norm))
++
++
 +def _kotlin_pkg_matches_or_parent(prefix: str, pkg_set: Set[str]) -> bool:
 +    if not prefix:
 +        return False
 +    if prefix in pkg_set:
 +        return True
++    if "." not in prefix:
++        return False
 +    needle = prefix + "."
 +    return any(p.startswith(needle) for p in pkg_set)
 +
@@ -840,6 +871,8 @@ diff --git a/language_semantics.py b/language_semantics.py
                  continue
              full = os.path.join(dirpath, filename)
              norm = normalize_path(full)
++            if is_kotlin_test_resource_path(norm):
++                continue
              pkg = ""
              try:
                  with open(full, "r", encoding="utf-8", errors="ignore") as fh:
@@ -880,7 +913,7 @@ diff --git a/language_semantics.py b/language_semantics.py
  
  
  # ---------------------------------------------------------------------------
-@@ -1314,16 +1369,106 @@
+@@ -1314,16 +1384,106 @@
  RUST_CRATE_BIN_DIRS = ("bin", "examples", "tests", "benches")
  
  
@@ -989,7 +1022,7 @@ diff --git a/language_semantics.py b/language_semantics.py
  def _split_rust_use_group(body: str) -> List[str]:
      """Split a `{...}` group body on top-level commas (R1)."""
      parts: List[str] = []
-@@ -1827,6 +1972,40 @@
+@@ -1827,6 +1987,40 @@
      return parsed["package_name"], parsed["lib_name"]
  
  
@@ -997,7 +1030,7 @@ diff --git a/language_semantics.py b/language_semantics.py
 +    r"^\s*\[(?:target\.[^\]]+\.)?(?:dev-|build-)?dependencies(?:\.([A-Za-z0-9_-]+))?\]\s*$"
 +)
 +_CARGO_ANY_SECTION_RE = re.compile(r"^\s*\[")
-+_CARGO_DEP_KEY_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*=")
++_CARGO_DEP_KEY_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*(?:=|\.)")
 +
 +
 +def rust_cargo_external_deps(manifest_text: str) -> Set[str]:

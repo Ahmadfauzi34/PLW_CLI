@@ -19,6 +19,7 @@ from core.simplification.brace_frontend import (
 from language_semantics import (
     kotlin_is_generated_import,
     kotlin_is_internal_import,
+    rust_cargo_external_deps,
 )
 
 
@@ -127,8 +128,14 @@ impl std::task::Wake for Wrapper {
     }
 }
 
-impl<F: for<'a> Fn(&'a u8)> Wrapper<F> {
+impl<F: for<'a> Fn(&'a u8) -> u64> Wrapper<F> {
     pub fn delegate_hrtb(&self, x: u64) -> u64 {
+        self.inner_call(x)
+    }
+}
+
+impl<F: Fn(&u8) -> u64> MyTrait for Wrapper<F> {
+    fn trait_with_arrow(&self, x: u64) -> u64 {
         self.inner_call(x)
     }
 }
@@ -140,6 +147,16 @@ pub fn Pin_LocalHash(pin: u64) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn c_entry(x: u64) -> u64 {
+    real_entry(x)
+}
+
+#[unsafe(export_name = "my_sym")]
+pub fn rust2024_export(x: u64) -> u64 {
+    real_entry(x)
+}
+
+#[unsafe(no_mangle)]
+pub fn rust2024_nomangle(x: u64) -> u64 {
     real_entry(x)
 }
 
@@ -158,10 +175,14 @@ fn real_forward(x: u64) -> u64 {
         self.assertFalse(records["from"]["private"])
         self.assertTrue(records["wake"]["is_trait_impl"])
         self.assertFalse(records["wake"]["private"])
-        # HRTB `for<'a>` inside generic bounds must NOT misclassify inherent impl as trait impl.
+        # HRTB `for<'a>` and `->` arrow inside generic bounds must NOT misclassify inherent impl as trait impl.
         self.assertFalse(records["delegate_hrtb"]["is_trait_impl"])
+        self.assertTrue(records["trait_with_arrow"]["is_trait_impl"])
+        self.assertFalse(records["trait_with_arrow"]["private"])
         self.assertTrue(records["Pin_LocalHash"]["is_ffi_export"])
         self.assertTrue(records["c_entry"]["is_ffi_export"])
+        self.assertTrue(records["rust2024_export"]["is_ffi_export"])
+        self.assertTrue(records["rust2024_nomangle"]["is_ffi_export"])
         self.assertTrue(records["test_helper"]["is_test_fn"])
 
         cands = _rs_direct_forwarding_wrapper_candidates(sources=sources)
@@ -172,11 +193,17 @@ fn real_forward(x: u64) -> u64 {
         """Kotlin imports classify SDK, generated Android classes, and .java interop cleanly."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Lint test stub under src/test/resources must not poison android.* imports.
+            # Lint test stubs (.kt and .java) under src/test/resources must not create
+            # false edges, poison kotlin_packages, or trigger false kotlin_java_interop.
             _write(
                 root,
                 "lint/src/test/resources/ActivityStub.kt",
                 "package android.app\nopen class Activity\n",
+            )
+            _write(
+                root,
+                "lint/src/test/resources/android/app/Service.java",
+                "package android.app;\npublic class Service {}\n",
             )
             # Real compat shim in androidx.* package.
             _write(
@@ -196,6 +223,8 @@ fn real_forward(x: u64) -> u64 {
                 "app/src/main/java/org/example/app/ui/MainScreen.kt",
                 "\n".join([
                     "package org.example.app.ui",
+                    "import android.app.Activity",
+                    "import android.app.Service",
                     "import android.app.Fragment",
                     "import androidx.recyclerview.widget.CompatHelper",
                     "import androidx.recyclerview.widget.RecyclerView",
@@ -230,6 +259,13 @@ fn real_forward(x: u64) -> u64 {
             }
             # Only the genuinely missing internal Kotlin class is unresolved.
             self.assertEqual(unres, {("kotlin_unresolved", "org.example.app.ui.TrulyMissingClass")})
+            # ActivityStub.kt must NEVER be an edge target for android.app.Activity!
+            self.assertFalse(
+                any(dst.endswith("ActivityStub.kt") for _src, dst in graph["edges"])
+            )
+            self.assertIn(("kotlin_external", "android.app.Activity"), ext)
+            self.assertIn(("kotlin_external", "android.app.Service"), ext)
+            self.assertNotIn(("kotlin_java_interop", "android.app.Service"), ext)
             self.assertIn(("kotlin_external", "android.app.Fragment"), ext)
             self.assertIn(("kotlin_external", "androidx.recyclerview.widget.RecyclerView"), ext)
             self.assertIn(("kotlin_generated", "org.example.app.R"), ext)
@@ -244,6 +280,10 @@ fn real_forward(x: u64) -> u64 {
         self.assertFalse(kotlin_is_internal_import("android.os.Bundle", frozenset({"android.os"})))
         self.assertTrue(kotlin_is_generated_import("org.example.app.BuildConfig", pkgs))
         self.assertTrue(kotlin_is_generated_import("org.example.app.databinding.FooBinding", pkgs))
+        # Single-segment root prefixes must not match generated Android classes.
+        self.assertFalse(kotlin_is_generated_import("org.R", pkgs))
+        self.assertFalse(kotlin_is_generated_import("org.BuildConfig", pkgs))
+        self.assertFalse(kotlin_is_generated_import("org.databinding.FooBinding", pkgs))
 
     def test_rust_workspace_reexport_aliases_macros_inline_mods_and_shadowed_ext(self) -> None:
         """Rust index resolves crate aliases, glob submodules, macro_export, proc_macro_derive, inline mods, and shadowed external deps."""
@@ -290,17 +330,22 @@ fn real_forward(x: u64) -> u64 {
                 "#[proc_macro_derive(IsCType, attributes(capi))]\npub fn derive_is_ctype() {}\n",
             )
 
-            # Crate 4: consumer crate with shadowed local `mod jni;` + external Cargo dep `jni`.
+            # Crate 4: consumer crate with shadowed local `mod jni;` + dotted workspace Cargo dep `jni.workspace = true`.
             _write(
                 root,
                 "app/Cargo.toml",
-                '[package]\nname = "my-app"\nversion = "0.1.0"\n[dependencies]\njni = "0.21"\n',
+                '[package]\nname = "my-app"\nversion = "0.1.0"\n[dependencies]\njni.workspace = true\nserde.version = "1.0"\n',
             )
-            _write(root, "app/src/lib.rs", "pub mod jni;\npub mod consumer;\n")
+            _write(root, "app/src/lib.rs", "pub mod jni;\npub mod consumer;\npub mod other;\n")
             _write(
                 root,
                 "app/src/jni.rs",
-                "use jni::objects::JObject;\nuse crate::jni::TrulyMissing;\n",
+                "pub struct SharedSym;\nuse jni::objects::JObject;\nuse crate::jni::TrulyMissing;\n",
+            )
+            _write(
+                root,
+                "app/src/other.rs",
+                "use jni::*;\nuse jni;\nuse jni::SharedSym;\nuse serde::Serialize;\n",
             )
             _write(
                 root,
@@ -338,7 +383,17 @@ fn real_forward(x: u64) -> u64 {
                 for e in graph["external_imports"]
             }
             self.assertEqual(unres, {("rust_unresolved", "crate::jni::TrulyMissing")})
+            # Sibling module `other.rs` importing shadowed external crate `jni` must NOT edge to `app/src/jni.rs`.
+            self.assertNotIn(("app/src/other.rs", "app/src/jni.rs"), edges)
             self.assertIn(("rust_external", "jni::objects::JObject"), ext)
+            self.assertIn(("rust_external", "jni"), ext)
+            self.assertIn(("rust_external", "jni::SharedSym"), ext)
+            self.assertIn(("rust_external", "serde::Serialize"), ext)
+            # Direct helper check for dotted Cargo dependency syntax.
+            self.assertEqual(
+                rust_cargo_external_deps("[dependencies]\njni.workspace = true\nserde.version = \"1.0\"\n[dependencies.tokio]\nworkspace = true\n"),
+                {"jni", "serde", "tokio"},
+            )
 
     def test_is_test_file_recognizes_pascalcase_and_hyphen_ts_js_tests(self) -> None:
         self.assertTrue(_is_test_file("node/ts/test/AccountKeysTest.ts"))
