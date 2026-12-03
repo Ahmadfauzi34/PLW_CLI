@@ -1,0 +1,1065 @@
+diff --git a/core/shared_graph.py b/core/shared_graph.py
+--- a/core/shared_graph.py
++++ b/core/shared_graph.py
+@@ -41,10 +41,12 @@
+     candidate_targets as _candidate_targets,
+     classify_js_import_nature as classify_import_nature,
+     has_cli_shebang as _has_cli_shebang,
++    is_kotlin_test_resource_path as _is_kotlin_test_resource_path,
+     is_source_file as _is_source_file,
+     is_tool_config_file as _is_tool_config_file,
+     kotlin_aidl_fqns as _kotlin_aidl_fqns,
+     kotlin_class_members as _kotlin_class_members,
++    kotlin_companion_fqns as _kotlin_companion_fqns,
+     kotlin_constructor_property_types as _kotlin_constructor_property_types,
+     kotlin_extension_declarations as _kotlin_extension_declarations,
+     kotlin_is_generated_import as _kotlin_is_generated,
+@@ -67,9 +69,12 @@
+     python_module_candidates,
+     resolve_relative_import_path as _resolve_import_path,
+     rust_cargo_bin_exe_refs as _rust_cargo_bin_exe_refs,
++    rust_cargo_external_deps as _rust_cargo_external_deps,
+     rust_cargo_package_name as _rust_cargo_package_name,
+     rust_cargo_targets as _rust_cargo_targets,
+     rust_has_inline_tests as _rust_has_inline_tests,
++    rust_inline_modules_and_symbols as _rust_inline_modules_and_symbols,
++    rust_macro_export_names as _rust_macro_export_names,
+     rust_manifest_entrypoints as _rust_manifest_entrypoints,
+     rust_module_path_of as _rust_module_path_of,
+     rust_pub_reexports as _rust_pub_reexports,
+@@ -320,7 +325,13 @@
+     base = os.path.basename(file_path)
+     if base in ("tests.rs", "test.rs"):
+         return True
+-    if base.endswith(("Test.kt", "Tests.kt", "Spec.kt", "_test.rs")):
++    if base.endswith((
++        "Test.kt", "Tests.kt", "Spec.kt", "_test.rs",
++        "Test.ts", "Tests.ts", "Spec.ts", "Test.tsx", "Tests.tsx", "Spec.tsx",
++        "Test.js", "Tests.js", "Spec.js", "Test.jsx", "Tests.jsx", "Spec.jsx",
++        "-test.ts", "-spec.ts", "-test.tsx", "-spec.tsx",
++        "-test.js", "-spec.js", "-test.jsx", "-spec.jsx",
++    )):
+         return True
+     if base.endswith(".py") and (base.startswith("test_") or base.endswith("_test.py")):
+         return True
+@@ -770,18 +781,20 @@
+     return dict(sorted(discovered.items()))
+ 
+ 
+-def _rust_package_for_file(file_path: str) -> Tuple[str, str]:
+-    """Return (lib_name, lib_root) for a Rust file from its nearest Cargo.toml (R1).
+-
+-    The lib target name defaults to the package name with `-` -> `_` (an
+-    explicit `[lib] name` wins — see `rust_cargo_package_name`). The lib
+-    root is the package dir's `src`, in corpus path form. Returns ("", "")
+-    when no manifest is found or the package has no `[package] name`
+-    (e.g. snapshot mode) — the caller then treats `<pkg>::` imports as
+-    external, never as wrong edges.
+-    """
++def _rust_manifest_info_for_file(
++    file_path: str,
++    manifest_cache: Optional[Dict[str, Tuple[str, str, Set[str]]]] = None,
++) -> Tuple[str, str, Set[str]]:
++    """Return `(lib_name, lib_root, external_deps)` from the nearest Cargo.toml."""
+     directory = os.path.dirname(file_path)
++    visited: List[str] = []
+     while True:
++        if manifest_cache is not None and directory in manifest_cache:
++            res = manifest_cache[directory]
++            for d in visited:
++                manifest_cache[d] = res
++            return res
++        visited.append(directory)
+         fs_dir = os.path.abspath(directory) if directory else os.getcwd()
+         manifest = os.path.join(fs_dir, "Cargo.toml")
+         if os.path.isfile(manifest):
+@@ -789,20 +802,41 @@
+                 with open(manifest, encoding="utf-8", errors="ignore") as f:
+                     text = f.read()
+             except OSError:
+-                return "", ""
+-            _package, lib_name = _rust_cargo_package_name(text)
+-            if not lib_name:
+-                return "", ""
+-            lib_root = _normalize_path(os.path.join(directory, "src")) if directory else "src"
+-            return lib_name, lib_root
++                res = ("", "", set())
++            else:
++                _package, lib_name = _rust_cargo_package_name(text)
++                ext_deps = _rust_cargo_external_deps(text)
++                if not lib_name:
++                    res = ("", "", ext_deps)
++                else:
++                    lib_root = _normalize_path(os.path.join(directory, "src")) if directory else "src"
++                    res = (lib_name, lib_root, ext_deps)
++            if manifest_cache is not None:
++                for d in visited:
++                    manifest_cache[d] = res
++            return res
+         if not directory:
+-            return "", ""
++            res = ("", "", set())
++            if manifest_cache is not None:
++                for d in visited:
++                    manifest_cache[d] = res
++            return res
+         parent = os.path.dirname(directory)
+         if parent == directory:
+-            return "", ""
++            res = ("", "", set())
++            if manifest_cache is not None:
++                for d in visited:
++                    manifest_cache[d] = res
++            return res
+         directory = parent
+ 
+ 
++def _rust_package_for_file(file_path: str) -> Tuple[str, str]:
++    """Return (lib_name, lib_root) for a Rust file from its nearest Cargo.toml (R1)."""
++    lib_name, lib_root, _deps = _rust_manifest_info_for_file(file_path)
++    return lib_name, lib_root
++
++
+ @dataclass
+ class _KotlinCorpusIndex:
+     packages: Set[str]
+@@ -815,6 +849,7 @@
+     same_pkg_index: Dict[str, List[Tuple[str, str, str]]]
+     stripped_map: Dict[str, str]
+     aidl_fqns: Set[str]
++    java_fqns: Set[str]
+     # (package, receiver, member) -> owner file, unique owner only.
+     ext_index: Dict[Tuple[str, str, str], str]
+     # Property name -> set of declared base types, per package and global.
+@@ -842,6 +877,9 @@
+     module_decls: Dict[Tuple[str, Tuple[str, ...]], Set[str]]
+     prod_body_tokens: Dict[str, Set[str]]
+     bin_cache: Dict[str, Dict[str, str]]
++    module_aliases: Dict[Tuple[str, Tuple[str, ...], str], Tuple[str, Tuple[str, ...]]]
++    super_module_aliases: Dict[Tuple[str, Tuple[str, ...], str], Tuple[str, Tuple[str, ...]]]
++    external_deps: Dict[str, Set[str]]
+ 
+ 
+ @dataclass
+@@ -931,6 +969,8 @@
+         if not _fp.endswith(".kt"):
+             continue
+         has_kotlin = True
++        if _is_kotlin_test_resource_path(_fp):
++            continue
+         _content = file_map.get(_fp, "")
+         _pkg = _kotlin_package_of(_content)
+         if not _pkg:
+@@ -997,6 +1037,7 @@
+     # returns collapse to None (member exists, return unknown).
+     kotlin_member_index: Dict[Tuple[str, str, str], Optional[str]] = {}
+     _member_global_owner: Dict[Tuple[str, str], str] = {}
++    _member_global_pkg: Dict[Tuple[str, str], str] = {}
+     _member_global_multi: Set[Tuple[str, str]] = set()
+     for (_pkg, _t, _m), _owners in kotlin_member_raw.items():
+         _known = {_r for _r in _owners.values() if _r is not None}
+@@ -1009,24 +1050,22 @@
+                 continue
+             if _gkey in _member_global_owner and _member_global_owner[_gkey] != _fp:
+                 del _member_global_owner[_gkey]
++                _member_global_pkg.pop(_gkey, None)
+                 _member_global_multi.add(_gkey)
+             else:
+                 _member_global_owner[_gkey] = _fp
+-    kotlin_member_global: Dict[Tuple[str, str], Optional[str]] = {}
+-    for (_t, _m), _fp in _member_global_owner.items():
+-        _rets = [
+-            _ret
+-            for (_p, _tt, _mm), _ret in kotlin_member_index.items()
+-            if (_tt, _mm) == (_t, _m)
+-            and _fp in kotlin_member_raw.get((_p, _tt, _mm), {})
+-        ]
+-        kotlin_member_global[(_t, _m)] = _rets[0] if _rets else None
++                _member_global_pkg.setdefault(_gkey, _pkg)
++    kotlin_member_global: Dict[Tuple[str, str], Optional[str]] = {
++        (_t, _m): kotlin_member_index.get((_member_global_pkg[(_t, _m)], _t, _m))
++        for (_t, _m) in _member_global_owner
++    }
+ 
+-    aidl_fqns = (
+-        _kotlin_aidl_fqns(scan_root_norm, ignore_dirs=ignore_dirs)
+-        if has_kotlin and scan_root_norm
+-        else set()
+-    )
++    if has_kotlin and scan_root_norm:
++        aidl_fqns, java_fqns = _kotlin_companion_fqns(
++            scan_root_norm, ignore_dirs=ignore_dirs
++        )
++    else:
++        aidl_fqns, java_fqns = set(), set()
+ 
+     return _KotlinCorpusIndex(
+         packages=kotlin_packages,
+@@ -1037,6 +1076,7 @@
+         same_pkg_index=kotlin_same_pkg_index,
+         stripped_map=kotlin_stripped_map,
+         aidl_fqns=aidl_fqns,
++        java_fqns=java_fqns,
+         ext_index=kotlin_ext_index,
+         prop_types_pkg=kotlin_prop_types_pkg,
+         prop_types_global=kotlin_prop_types_global,
+@@ -1079,6 +1119,36 @@
+     return None
+ 
+ 
++def _follow_rust_module_aliases(
++    target_root: str,
++    base: Tuple[str, ...],
++    rest: List[str],
++    module_aliases: Dict[Tuple[str, Tuple[str, ...], str], Tuple[str, Tuple[str, ...]]],
++) -> Tuple[str, Tuple[str, ...], List[str], bool]:
++    """Follow Rust `pub use <crate_or_mod> as <alias>` and glob submodule re-export redirects."""
++    if not module_aliases or not rest:
++        return target_root, base, rest, False
++    cur_root = target_root
++    cur_mod = base
++    rem = list(rest)
++    ever_jumped = False
++    for _ in range(8):
++        jumped = False
++        prefix: Tuple[str, ...] = cur_mod
++        for idx, seg in enumerate(rem):
++            alias_target = module_aliases.get((cur_root, prefix, seg))
++            if alias_target is not None:
++                cur_root, cur_mod = alias_target
++                rem = rem[idx + 1 :]
++                jumped = True
++                ever_jumped = True
++                break
++            prefix = prefix + (seg,)
++        if not jumped:
++            break
++    return cur_root, cur_mod, rem, ever_jumped
++
++
+ def _build_rust_index(
+     all_files: List[str],
+     file_map: Dict[str, str],
+@@ -1089,10 +1159,12 @@
+     rust_symbol_index: Dict[Tuple[str, Tuple[str, ...], str], str] = {}
+     rust_top_modules: Dict[str, Set[str]] = {}
+     rust_package_lib: Dict[str, str] = {}
++    rust_external_deps: Dict[str, Set[str]] = {}
+     rust_file_decls: Dict[str, Set[str]] = {}
+     rust_prod_body_tokens: Dict[str, Set[str]] = {}
+     rust_reexports: List[Tuple[str, Tuple[str, ...], str, Optional[str], bool]] = []
+     rust_all_uses: List[Tuple[str, Tuple[str, ...], str, Optional[str], bool]] = []
++    manifest_cache: Dict[str, Tuple[str, str, Set[str]]] = {}
+ 
+     for _fp in all_files:
+         if not _fp.endswith(".rs"):
+@@ -1109,16 +1181,31 @@
+         rust_prod_body_tokens[_fp] = set(_RUST_IDENT_TOKEN_REGEX.findall(_clean_prod))
+         for _name in _decls:
+             rust_symbol_index.setdefault((_root, _modpath, _name), _fp)
++        # Rust `#[macro_export] macro_rules!` macros are exported at the crate root `()`.
++        for _mname in _rust_macro_export_names(_content):
++            rust_symbol_index.setdefault((_root, (), _mname), _fp)
++        # Inline `mod foo { ... }` submodules and their symbols.
++        _inline_mods, _inline_syms = _rust_inline_modules_and_symbols(_content)
++        for _sub_path in _inline_mods:
++            _full_sub = _modpath + _sub_path
++            rust_module_index.setdefault((_root, _full_sub), _fp)
++            if _full_sub:
++                rust_top_modules.setdefault(_root, set()).add(_full_sub[0])
++        for _sub_path, _sym in _inline_syms:
++            rust_symbol_index.setdefault((_root, _modpath + _sub_path, _sym), _fp)
+         for _rpath, _ralias, _rwild in _rust_pub_reexports(_content, include_private=False):
+             rust_reexports.append((_root, _modpath, _rpath, _ralias, _rwild))
+         for _rpath, _ralias, _rwild in _rust_pub_reexports(_content, include_private=True):
+             rust_all_uses.append((_root, _modpath, _rpath, _ralias, _rwild))
+-        _lib_name, _lib_root = _rust_package_for_file(_fp)
++        _lib_name, _lib_root, _ext_deps = _rust_manifest_info_for_file(_fp, manifest_cache)
+         if _lib_name and _lib_root:
+             rust_package_lib.setdefault(_lib_name, _lib_root)
++        if _ext_deps:
++            rust_external_deps.setdefault(_root, set()).update(_ext_deps)
+ 
+     def _propagate(
+         target_index: Dict[Tuple[str, Tuple[str, ...], str], str],
++        target_aliases: Dict[Tuple[str, Tuple[str, ...], str], Tuple[str, Tuple[str, ...]]],
+         items: List[Tuple[str, Tuple[str, ...], str, Optional[str], bool]],
+     ) -> None:
+         for _ in range(6):
+@@ -1126,6 +1213,12 @@
+             by_module: Dict[Tuple[str, Tuple[str, ...]], List[Tuple[str, str]]] = {}
+             for (_r, _m, _sym), _def_fp in target_index.items():
+                 by_module.setdefault((_r, _m), []).append((_sym, _def_fp))
++            child_mods: Dict[Tuple[str, Tuple[str, ...]], Dict[str, Tuple[str, Tuple[str, ...]]]] = {}
++            for (_r, _m) in rust_module_index:
++                if _m:
++                    child_mods.setdefault((_r, _m[:-1]), {}).setdefault(_m[-1], (_r, _m))
++            for (_r, _m, _aname), _dest in target_aliases.items():
++                child_mods.setdefault((_r, _m), {}).setdefault(_aname, _dest)
+ 
+             for own_root, own_mod, raw_path, alias, wildcard in items:
+                 resolved = _resolve_rust_reexport_path(
+@@ -1139,6 +1232,9 @@
+                 if resolved is None:
+                     continue
+                 target_root, base, rest = resolved
++                target_root, base, rest, _jumped = _follow_rust_module_aliases(
++                    target_root, base, rest, target_aliases
++                )
+                 if wildcard:
+                     src_mod = base + tuple(rest)
+                     for _sym, _def_fp in by_module.get((target_root, src_mod), ()):
+@@ -1146,18 +1242,36 @@
+                         if key not in target_index:
+                             target_index[key] = _def_fp
+                             changed = True
++                    # Propagate child submodules re-exported via `pub use api::*;`.
++                    for _cname, _cdest in child_mods.get((target_root, src_mod), {}).items():
++                        akey = (own_root, own_mod, _cname)
++                        if akey not in target_aliases:
++                            target_aliases[akey] = _cdest
++                            changed = True
++                        _cfp = rust_module_index.get(_cdest)
++                        if _cfp and akey not in target_index:
++                            target_index[akey] = _cfp
++                            changed = True
+                     continue
+                 if not rest:
+                     src_mod = base
+                     src_fp = rust_module_index.get((target_root, src_mod))
+                     exported_name = alias or (base[-1] if base else "")
++                    mod_target = (target_root, src_mod) if src_fp is not None else None
+                 else:
++                    full_target = base + tuple(rest)
+                     src_mod = base + tuple(rest[:-1])
+                     src_sym = rest[-1]
+-                    src_fp = rust_module_index.get((target_root, base + tuple(rest)))
++                    src_fp = rust_module_index.get((target_root, full_target))
++                    mod_target = (target_root, full_target) if src_fp is not None else None
+                     if src_fp is None:
+                         src_fp = target_index.get((target_root, src_mod, src_sym))
+                     exported_name = alias or src_sym
++                if mod_target is not None and exported_name:
++                    akey = (own_root, own_mod, exported_name)
++                    if akey not in target_aliases:
++                        target_aliases[akey] = mod_target
++                        changed = True
+                 if src_fp and exported_name:
+                     key = (own_root, own_mod, exported_name)
+                     if key not in target_index:
+@@ -1166,13 +1280,15 @@
+             if not changed:
+                 break
+ 
+-    # 1. Propagate `pub use` re-exports into `rust_symbol_index` (publicly visible).
+-    _propagate(rust_symbol_index, rust_reexports)
++    # 1. Propagate `pub use` re-exports into `rust_symbol_index` and `rust_module_aliases`.
++    rust_module_aliases: Dict[Tuple[str, Tuple[str, ...], str], Tuple[str, Tuple[str, ...]]] = {}
++    _propagate(rust_symbol_index, rust_module_aliases, rust_reexports)
+ 
+     # 2. Propagate top-level private `use` imports into `rust_super_symbol_index`
+     # so child submodules (`use super::ActiveOp;`) resolve parent lexical scope.
+     rust_super_symbol_index: Dict[Tuple[str, Tuple[str, ...], str], str] = dict(rust_symbol_index)
+-    _propagate(rust_super_symbol_index, rust_all_uses)
++    rust_super_module_aliases: Dict[Tuple[str, Tuple[str, ...], str], Tuple[str, Tuple[str, ...]]] = dict(rust_module_aliases)
++    _propagate(rust_super_symbol_index, rust_super_module_aliases, rust_all_uses)
+ 
+     rust_module_decls: Dict[Tuple[str, Tuple[str, ...]], Set[str]] = {}
+     for (_r, _m, _sym), _def_fp in rust_symbol_index.items():
+@@ -1189,6 +1305,9 @@
+         module_decls=rust_module_decls,
+         prod_body_tokens=rust_prod_body_tokens,
+         bin_cache={},
++        module_aliases=rust_module_aliases,
++        super_module_aliases=rust_super_module_aliases,
++        external_deps=rust_external_deps,
+     )
+ 
+ 
+@@ -1393,6 +1512,18 @@
+             "raw_import": raw_import,
+             "reason": "kotlin_aidl_generated",
+         })
++    elif state.kotlin_index.java_fqns and (
++        raw_import in state.kotlin_index.java_fqns
++        or any(
++            ".".join(raw_import.split(".")[:k]) in state.kotlin_index.java_fqns
++            for k in range(len(raw_import.split(".")) - 1, 1, -1)
++        )
++    ):
++        state.external_imports.append({
++            "importer": fp,
++            "raw_import": raw_import,
++            "reason": "kotlin_java_interop",
++        })
+     elif _kotlin_is_internal(raw_import, state.kotlin_index.packages):
+         state.unresolved_imports.append({
+             "importer": fp,
+@@ -1509,23 +1640,38 @@
+         base = own_mod
+         rest = segs
+         own_package = True
++    elif own_mod and segs[0] in state.rust_index.external_deps.get(own_root, set()):
++        state.external_imports.append({
++            "importer": fp,
++            "raw_import": raw_import,
++            "reason": "rust_external",
++        })
++        return
+     else:
+         base = ()
+         rest = segs
+ 
+-    full = base + tuple(rest)
++    eff_root, eff_base, eff_rest, alias_jumped = _follow_rust_module_aliases(
++        target_root, base, rest, state.rust_index.module_aliases
++    )
++    if not alias_jumped and segs[0] == "super":
++        eff_root, eff_base, eff_rest, alias_jumped = _follow_rust_module_aliases(
++            target_root, base, rest, state.rust_index.super_module_aliases
++        )
++
++    full = eff_base + tuple(eff_rest)
+     matched = None
+-    if rest:
+-        matched = state.rust_index.module_index.get((target_root, full))
+-    elif anchored:
+-        matched = state.rust_index.module_index.get((target_root, base))
+-    if not matched and rest and not item.get("wildcard"):
++    if eff_rest:
++        matched = state.rust_index.module_index.get((eff_root, full))
++    elif anchored or own_package or alias_jumped:
++        matched = state.rust_index.module_index.get((eff_root, eff_base))
++    if not matched and eff_rest and not item.get("wildcard"):
+         matched = state.rust_index.symbol_index.get(
+-            (target_root, base + tuple(rest[:-1]), rest[-1])
++            (eff_root, eff_base + tuple(eff_rest[:-1]), eff_rest[-1])
+         )
+         if not matched and segs[0] == "super":
+             matched = state.rust_index.super_symbol_index.get(
+-                (target_root, base + tuple(rest[:-1]), rest[-1])
++                (eff_root, eff_base + tuple(eff_rest[:-1]), eff_rest[-1])
+             )
+     if matched == fp:
+         return
+@@ -1535,7 +1681,7 @@
+         else:
+             state.non_cfg_test_targets.add(matched)
+             if item.get("wildcard"):
+-                tgt_mod = state.rust_index.file_module.get(matched, (target_root, ()))
++                tgt_mod = state.rust_index.file_module.get(matched, (eff_root, ()))
+                 tgt_decls = state.rust_index.module_decls.get(tgt_mod) or state.rust_index.file_decls.get(matched, set())
+                 src_tokens = state.rust_index.prod_body_tokens.get(fp, set())
+                 used_syms = tgt_decls & src_tokens
+@@ -1550,6 +1696,16 @@
+                 elif is_parent_child_wild:
+                     usages = ["rust_facade_reexport"]
+         _record_resolved_edge(state, fp, matched, nature, usages, resolved_targets)
++    elif (
++        not anchored
++        and segs[0] not in state.rust_index.package_lib
++        and segs[0] in state.rust_index.external_deps.get(own_root, set())
++    ):
++        state.external_imports.append({
++            "importer": fp,
++            "raw_import": raw_import,
++            "reason": "rust_external",
++        })
+     elif anchored or own_package or (
+         rest and rest[0] in state.rust_index.top_modules.get(target_root, set())
+     ):
+diff --git a/core/simplification/adjudication.py b/core/simplification/adjudication.py
+--- a/core/simplification/adjudication.py
++++ b/core/simplification/adjudication.py
+@@ -5,26 +5,66 @@
+ from pathlib import Path
+ from typing import Any, Dict, Optional
+ 
+-from core.simplification.common import (
+-    _relative_graph_path,
+-)
++def _build_proof_surface_graph_index(graph: Dict[str, Any], root: Path) -> Dict[str, Any]:
++    """Precompute normalized adjacency and incident edge lists once per graph.
+ 
+-def _proof_surface(candidate: Dict[str, Any], graph: Dict[str, Any], root: Path) -> Dict[str, Any]:
++    Avoids repeating O(|E|) `Path.resolve()` syscalls for every candidate in
++    large polyglot repositories.
++    """
++    root_resolved = root.resolve()
++    root_norm = root_resolved.as_posix().rstrip("/")
++    prefix = root_norm + "/"
++    norm_cache: Dict[str, str] = {}
++
++    def _norm(raw_path: str) -> str:
++        cached = norm_cache.get(raw_path)
++        if cached is not None:
++            return cached
++        try:
++            rel = Path(raw_path).resolve().relative_to(root_resolved).as_posix()
++        except Exception:
++            normalized = raw_path.replace("\\", "/")
++            rel = normalized[len(prefix):] if normalized.startswith(prefix) else normalized
++        norm_cache[raw_path] = rel
++        return rel
++
++    adjacency: Dict[str, set[str]] = {}
++    reverse: Dict[str, set[str]] = {}
++    out_edges: Dict[str, list[str]] = {}
++    in_edges: Dict[str, list[str]] = {}
++    for a, b in graph.get("edges", []):
++        source = _norm(str(a))
++        target = _norm(str(b))
++        adjacency.setdefault(source, set()).add(target)
++        reverse.setdefault(target, set()).add(source)
++        out_edges.setdefault(source, []).append(target)
++        in_edges.setdefault(target, []).append(source)
++    return {
++        "adjacency": adjacency,
++        "reverse": reverse,
++        "out_edges": out_edges,
++        "in_edges": in_edges,
++    }
++
++
++def _proof_surface(
++    candidate: Dict[str, Any],
++    graph: Dict[str, Any],
++    root: Path,
++    *,
++    _graph_index: Optional[Dict[str, Any]] = None,
++) -> Dict[str, Any]:
+     """Estimate the amount of code/proof surface a simplification can disturb.
+ 
+     This is a prioritization heuristic only.  It never proves equivalence and
+     never changes the acceptance contract.
+     """
+     owners = set(candidate.get("files", []))
+-    edges = [
+-        (_relative_graph_path(str(a), root), _relative_graph_path(str(b), root))
+-        for a, b in graph.get("edges", [])
+-    ]
+-    adjacency: Dict[str, set[str]] = {}
+-    reverse: Dict[str, set[str]] = {}
+-    for source, target in edges:
+-        adjacency.setdefault(source, set()).add(target)
+-        reverse.setdefault(target, set()).add(source)
++    index = _graph_index if _graph_index is not None else _build_proof_surface_graph_index(graph, root)
++    adjacency: Dict[str, set[str]] = index["adjacency"]
++    reverse: Dict[str, set[str]] = index["reverse"]
++    out_edges: Dict[str, list[str]] = index["out_edges"]
++    in_edges: Dict[str, list[str]] = index["in_edges"]
+ 
+     direct: set[str] = set()
+     for owner in owners:
+@@ -63,9 +103,8 @@
+             or file == "fixture_check.py"
+         )
+     }
+-    fan_edges = sum(
+-        1 for source, target in edges
+-        if source in owners or target in owners
++    fan_edges = sum(len(out_edges.get(owner, ())) for owner in owners) + sum(
++        1 for owner in owners for src in in_edges.get(owner, ()) if src not in owners
+     )
+ 
+     # Deliberately interpretable ordinal risk.  Large cross-domain/public
+diff --git a/core/simplification/brace_frontend.py b/core/simplification/brace_frontend.py
+--- a/core/simplification/brace_frontend.py
++++ b/core/simplification/brace_frontend.py
+@@ -404,6 +404,109 @@
+     return None, -1
+ 
+ 
++_RS_FFI_ATTRS = frozenset({
++    "bridge_fn", "no_mangle", "export_name", "wasm_bindgen", "jni_fn",
++})
++_RS_TEST_ATTRS = frozenset({"test", "rstest"})
++
++
++def _rs_trait_impl_spans(masked: str) -> List[Tuple[int, int]]:
++    """Return `(brace_open, brace_close)` spans for Rust `impl ... for ... { ... }` blocks."""
++    spans: List[Tuple[int, int]] = []
++    n = len(masked)
++    for impl_match in re.finditer(r"\bimpl\b", masked):
++        idx = impl_match.end()
++        angle = 0
++        paren = 0
++        bracket = 0
++        seen_where = False
++        has_trait_for = False
++        brace_open = -1
++        while idx < n:
++            ch = masked[idx]
++            if ch == "<":
++                angle += 1
++            elif ch == ">":
++                if angle > 0 and (idx == 0 or masked[idx - 1] not in ("-", "=")):
++                    angle -= 1
++            elif ch == "(":
++                paren += 1
++            elif ch == ")":
++                if paren > 0:
++                    paren -= 1
++            elif ch == "[":
++                bracket += 1
++            elif ch == "]":
++                if bracket > 0:
++                    bracket -= 1
++            elif ch == ";" and angle == 0 and paren == 0 and bracket == 0:
++                break
++            elif ch == "{" and angle == 0 and paren == 0 and bracket == 0:
++                brace_open = idx
++                break
++            elif angle == 0 and paren == 0 and bracket == 0 and (ch.isalpha() or ch == "_"):
++                end_tok = idx + 1
++                while end_tok < n and (masked[end_tok].isalnum() or masked[end_tok] == "_"):
++                    end_tok += 1
++                tok = masked[idx:end_tok]
++                if tok == "where":
++                    seen_where = True
++                elif tok == "for" and not seen_where:
++                    # Exclude HRTB `for<'a>` which is immediately followed by `<`.
++                    look = _skip_js_space(masked, end_tok)
++                    if look >= n or masked[look] != "<":
++                        has_trait_for = True
++                idx = end_tok
++                continue
++            idx += 1
++        if brace_open >= 0 and has_trait_for:
++            brace_close = _matching_js_brace(masked, brace_open)
++            if brace_close >= 0:
++                spans.append((brace_open, brace_close))
++    return spans
++
++
++def _preceding_rs_attributes(masked: str, pos: int) -> Set[str]:
++    """Collect outer `#[...]` attribute leaf names immediately preceding a Rust `fn`."""
++    attrs: Set[str] = set()
++    idx = pos
++    while idx > 0:
++        while idx > 0 and masked[idx - 1].isspace():
++            idx -= 1
++        if idx <= 0 or masked[idx - 1] != "]":
++            break
++        depth = 0
++        start = idx - 1
++        while start >= 0:
++            ch = masked[start]
++            if ch == "]":
++                depth += 1
++            elif ch == "[":
++                depth -= 1
++                if depth == 0:
++                    break
++            start -= 1
++        if depth != 0 or start <= 0 or masked[start - 1] != "#":
++            break
++        inner = masked[start + 1 : idx - 1].strip()
++        head_match = re.match(r"([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)", inner)
++        if head_match:
++            path_name = head_match.group(1)
++            attrs.add(path_name)
++            attrs.add(path_name.rsplit("::", 1)[-1])
++            if path_name == "unsafe":
++                unsafe_inner = re.match(
++                    r"unsafe\s*\(\s*([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)",
++                    inner,
++                )
++                if unsafe_inner:
++                    u_path = unsafe_inner.group(1)
++                    attrs.add(u_path)
++                    attrs.add(u_path.rsplit("::", 1)[-1])
++        idx = start - 1
++    return attrs
++
++
+ def _rs_function_records(*, sources: List[Tuple[str, str, str]]) -> List[Dict[str, Any]]:
+     """Discover conservative block-bodied Rust functions and methods.
+ 
+@@ -415,7 +518,7 @@
+     seen: set[Tuple[str, int]] = set()
+     declaration = re.compile(
+         r"(?P<pub>\bpub(?:\s*\([^)]*\))?\s+)?"
+-        r"(?P<mods>(?:(?:async|unsafe|const|extern\s+\"[^\"]*\")\s+)*)"
++        r"(?P<mods>(?:(?:async|unsafe|const|extern(?:\s+\"[^\"]*\")?)\s+)*)"
+         r"\bfn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^;{}()]*>)?\s*\("
+     )
+     macro_def = re.compile(r"\bmacro_rules!\s*[A-Za-z_][A-Za-z0-9_]*\s*\{")
+@@ -426,6 +529,7 @@
+             macro_close = _matching_js_brace(masked, macro_open)
+             if macro_close >= 0:
+                 macro_spans.append((macro_open, macro_close))
++        trait_impl_spans = _rs_trait_impl_spans(masked)
+         for match in declaration.finditer(masked):
+             if any(start <= match.start() <= end for start, end in macro_spans):
+                 continue
+@@ -444,13 +548,23 @@
+             name = match.group("name")
+             exported = bool(match.group("pub"))
+             mods = match.group("mods") or ""
++            is_trait_impl = any(
++                start < match.start() < end for start, end in trait_impl_spans
++            )
++            rs_attrs = _preceding_rs_attributes(masked, match.start())
++            is_test_fn = bool(rs_attrs & _RS_TEST_ATTRS)
++            is_ffi_export = bool(rs_attrs & _RS_FFI_ATTRS) or ("extern" in mods.split())
+             records.append({
+                 "file": rel, "source": source, "masked": masked, "name": name,
+                 "start": match.start(), "params_open": params_open, "params_close": params_close,
+                 "params": params, "body_open": body_open, "body_close": body_close,
+                 "line_start": source.count("\n", 0, match.start()) + 1,
+                 "line_end": source.count("\n", 0, body_close) + 1,
+-                "exported": exported, "private": not exported,
++                "exported": exported or is_ffi_export,
++                "private": (not exported) and (not is_trait_impl) and (not is_ffi_export),
++                "is_trait_impl": is_trait_impl,
++                "is_test_fn": is_test_fn,
++                "is_ffi_export": is_ffi_export,
+                 "async": "async" in mods.split(), "form": "function",
+                 "expr_start": -1, "expr_end": -1,
+             })
+@@ -720,6 +834,9 @@
+                 or "/src/commontest/" in norm_file
+             ):
+                 continue
++        elif lang == "rs":
++            if fn.get("is_trait_impl") or fn.get("is_test_fn") or fn.get("is_ffi_export"):
++                continue
+         forward_params = [p for p in params if p != "self"]
+         callee: Optional[str] = None
+         if fn["form"] == "expression":
+@@ -775,7 +892,7 @@
+             )
+         if not callee or callee.split(".")[-1] == fn["name"]:
+             continue
+-        if lang == "kt":
++        if lang in ("kt", "rs"):
+             leaf = callee.split(".")[-1]
+             if leaf and leaf[0].isupper():
+                 continue
+diff --git a/core/simplification_analyzer.py b/core/simplification_analyzer.py
+--- a/core/simplification_analyzer.py
++++ b/core/simplification_analyzer.py
+@@ -106,6 +106,7 @@
+     _semantic_control_flow_candidates,
+ )
+ from core.simplification.adjudication import (
++    _build_proof_surface_graph_index,
+     _proof_surface,
+     _witness_has,
+     _recommend_candidate,
+@@ -258,8 +259,9 @@
+         + kt_candidates
+     )
+ 
++    proof_surface_index = _build_proof_surface_graph_index(graph, root_path)
+     for group in all_candidates:
+-        surface = _proof_surface(group, graph, root_path)
++        surface = _proof_surface(group, graph, root_path, _graph_index=proof_surface_index)
+         gain_loc = int(group.get("estimated_removable_loc", group.get("estimated_removable_duplicate_loc", 0)))
+         implementation_reduction = max(1, int(group.get("member_count", 1)) - 1)
+         gain_units = float(gain_loc) + 2.0 * float(implementation_reduction)
+diff --git a/language_semantics.py b/language_semantics.py
+--- a/language_semantics.py
++++ b/language_semantics.py
+@@ -1188,61 +1188,131 @@
+     return candidates
+ 
+ 
++_KOTLIN_EXTERNAL_SDK_ROOTS = frozenset({
++    "android", "androidx", "java", "javax", "kotlin", "kotlinx", "dalvik",
++})
++_KOTLIN_EXTERNAL_SDK_PREFIXES = ("org.w3c.", "org.xml.", "org.json.")
++
++
+ def kotlin_is_internal_import(raw_import: str, packages: Iterable[str]) -> bool:
+-    """True when a dotted prefix of the FQN is a package declared in the corpus."""
++    """True when a dotted prefix of the FQN is a package declared in the corpus.
++
++    Standard JVM/Android SDK root namespaces are always treated as external
++    when an import did not resolve to an actual corpus file (so a single compat
++    shim or lint test stub under `android.*`/`androidx.*` never poisons every
++    unresolved SDK import into `kotlin_unresolved`).
++    """
+     parts = raw_import.split(".")
+-    pkg_set = set(packages)
++    if not parts or parts[0] in _KOTLIN_EXTERNAL_SDK_ROOTS or raw_import.startswith(_KOTLIN_EXTERNAL_SDK_PREFIXES):
++        return False
++    pkg_set = packages if isinstance(packages, (set, frozenset)) else set(packages)
+     return any(".".join(parts[:k]) in pkg_set for k in range(1, len(parts)))
+ 
+ 
++_KOTLIN_TEST_RESOURCE_PATH_RE = re.compile(
++    r"/(?:src/)?(?:test|androidtest)/resources/", re.IGNORECASE
++)
++
++
++def is_kotlin_test_resource_path(path: str) -> bool:
++    """True for lint/test fixture files under `/(src/)?(test|androidTest)/resources/`."""
++    norm = "/" + path.replace("\\", "/").lstrip("/")
++    return bool(_KOTLIN_TEST_RESOURCE_PATH_RE.search(norm))
++
++
++def _kotlin_pkg_matches_or_parent(prefix: str, pkg_set: Set[str]) -> bool:
++    if not prefix:
++        return False
++    if prefix in pkg_set:
++        return True
++    if "." not in prefix:
++        return False
++    needle = prefix + "."
++    return any(p.startswith(needle) for p in pkg_set)
++
++
+ def kotlin_is_generated_import(raw_import: str, packages: Iterable[str]) -> bool:
+-    """True for `<known-package>.R`: the Android generated R class, which has
+-    no source file in the corpus and must not count as unresolved (K5)."""
+-    return raw_import.endswith(".R") and raw_import[:-2] in set(packages)
++    """True for Android generated classes (`<pkg>.R`, `<pkg>.BuildConfig`,
++    `<pkg>.BR`, `<pkg>.databinding.<Binding>`) that have no `.kt` source file
++    in the corpus and must not count as unresolved (K5)."""
++    pkg_set = packages if isinstance(packages, (set, frozenset)) else set(packages)
++    for suffix in (".R", ".BuildConfig", ".BR"):
++        if raw_import.endswith(suffix):
++            return _kotlin_pkg_matches_or_parent(raw_import[:-len(suffix)], pkg_set)
++    if ".databinding." in raw_import:
++        prefix, tail = raw_import.split(".databinding.", 1)
++        if tail and "." not in tail:
++            return _kotlin_pkg_matches_or_parent(prefix, pkg_set)
++    return False
+ 
+ 
+ _AIDL_PACKAGE_REGEX = re.compile(r"^\s*package\s+([\w.]+)\s*;", re.MULTILINE)
+ 
+ 
+-def kotlin_aidl_fqns(
++def kotlin_companion_fqns(
+     scan_root: str,
+     ignore_dirs: Optional[Set[str]] = None,
+-) -> Set[str]:
+-    """Return generated Java/Kotlin FQNs backed by `.aidl` interface files under scan_root."""
++) -> Tuple[Set[str], Set[str]]:
++    """Return `(aidl_fqns, java_fqns)` discovered in a single walk under `scan_root`.
++
++    `aidl_fqns` are generated Java/Kotlin FQNs backed by `.aidl` interfaces.
++    `java_fqns` are top-level FQNs backed by same-repo `.java` files so hybrid
++    Kotlin/Java projects classify Java interop imports honestly instead of
++    flagging them as `kotlin_unresolved`.
++    """
+     if not scan_root or not os.path.isdir(scan_root):
+-        return set()
++        return set(), set()
+     ignored = set(_DEFAULT_MANIFEST_SKIP_DIRS)
+     if ignore_dirs:
+         ignored.update(ignore_dirs)
+-    fqns: Set[str] = set()
++    aidl_fqns: Set[str] = set()
++    java_fqns: Set[str] = set()
+     for dirpath, dirnames, filenames in os.walk(scan_root):
+         dirnames[:] = sorted(
+             d for d in dirnames if d not in ignored and not d.startswith(".")
+         )
+         for filename in sorted(filenames):
+-            if not filename.endswith(".aidl"):
++            is_aidl = filename.endswith(".aidl")
++            is_java = not is_aidl and filename.endswith(".java")
++            if not is_aidl and not is_java:
+                 continue
+             stem = filename[:-5]
+-            if not stem:
++            if not stem or (is_java and stem in ("package-info", "module-info")):
+                 continue
+             full = os.path.join(dirpath, filename)
+             norm = normalize_path(full)
++            if is_kotlin_test_resource_path(norm):
++                continue
+             pkg = ""
+             try:
+                 with open(full, "r", encoding="utf-8", errors="ignore") as fh:
+-                    text = fh.read()
++                    text = fh.read() if is_aidl else fh.read(4096)
+                 m = _AIDL_PACKAGE_REGEX.search(strip_js_comments(text))
+                 if m:
+                     pkg = m.group(1)
+             except OSError:
+                 pass
+-            if not pkg and "/aidl/" in norm:
+-                rel_dir = os.path.dirname(norm.split("/aidl/", 1)[1])
+-                if rel_dir:
+-                    pkg = rel_dir.replace("/", ".")
++            if not pkg:
++                marker = "/aidl/" if is_aidl else "/java/"
++                if marker in norm:
++                    rel_dir = os.path.dirname(norm.split(marker, 1)[1])
++                    if rel_dir:
++                        pkg = rel_dir.replace("/", ".")
+             if pkg:
+-                fqns.add(f"{pkg}.{stem}")
+-    return fqns
++                if is_aidl:
++                    aidl_fqns.add(f"{pkg}.{stem}")
++                else:
++                    java_fqns.add(f"{pkg}.{stem}")
++    return aidl_fqns, java_fqns
++
++
++def kotlin_aidl_fqns(
++    scan_root: str,
++    ignore_dirs: Optional[Set[str]] = None,
++) -> Set[str]:
++    """Return generated Java/Kotlin FQNs backed by `.aidl` interface files under scan_root."""
++    aidl_fqns, _java_fqns = kotlin_companion_fqns(scan_root, ignore_dirs=ignore_dirs)
++    return aidl_fqns
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -1314,16 +1384,106 @@
+ RUST_CRATE_BIN_DIRS = ("bin", "examples", "tests", "benches")
+ 
+ 
++_RUST_PROC_MACRO_DERIVE_REGEX = re.compile(
++    r"#\[\s*proc_macro_derive\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)"
++)
++_RUST_MACRO_EXPORT_REGEX = re.compile(
++    r"#\[\s*macro_export\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*macro_rules!\s*([A-Za-z_][A-Za-z0-9_]*)"
++)
++_RUST_INLINE_MOD_HEAD_REGEX = re.compile(
++    r"(?:^|[;}\s])(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*$"
++)
++_RUST_INDENTED_DECL_REGEX = re.compile(
++    r"^[ \t]*(?:macro_rules!\s+([A-Za-z_][\w]*)|"
++    r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+|extern(?:\s+\"[^\"]*\")?\s+|default\s+)*"
++    r"(?:fn|struct|enum|union|trait|type|const|static|mod)\s+([A-Za-z_][\w]*))",
++    re.MULTILINE,
++)
++
++
+ def rust_top_level_names(content: str) -> List[str]:
+-    """Return top-level declaration names of a Rust file (R1)."""
++    """Return top-level declaration names of a Rust file (R1), including proc_macro_derive exports."""
++    stripped = strip_js_comments(content)
+     names: List[str] = []
+-    for macro_name, decl_name in RUST_DECL_REGEX.findall(strip_js_comments(content)):
++    for macro_name, decl_name in RUST_DECL_REGEX.findall(stripped):
+         name = macro_name or decl_name
+         if name:
+             names.append(name)
++    for derive_name in _RUST_PROC_MACRO_DERIVE_REGEX.findall(stripped):
++        if derive_name:
++            names.append(derive_name)
+     return names
+ 
+ 
++def rust_macro_export_names(content: str) -> List[str]:
++    """Return `#[macro_export] macro_rules!` names, which Rust exports at the crate root."""
++    clean = _rust_strip_comments_and_strings(content)
++    return _RUST_MACRO_EXPORT_REGEX.findall(clean)
++
++
++def rust_inline_modules_and_symbols(
++    content: str,
++) -> Tuple[List[Tuple[str, ...]], List[Tuple[Tuple[str, ...], str]]]:
++    """Extract inline `mod name { ... }` submodules and their declared symbols.
++
++    Scans brace-balanced blocks at module scope so `mod` tokens inside
++    function bodies or `macro_rules!` templates are ignored.
++    """
++    clean = _rust_strip_comments_and_strings(content)
++    inline_mods: List[Tuple[str, ...]] = []
++    inline_syms: List[Tuple[Tuple[str, ...], str]] = []
++
++    def _walk(start: int, end: int, prefix: Tuple[str, ...]) -> None:
++        i = start
++        stmt_start = start
++        depth0_parts: List[str] = []
++        chunk_start = start
++        while i < end:
++            ch = clean[i]
++            if ch == ";":
++                stmt_start = i + 1
++                i += 1
++                continue
++            if ch == "{":
++                depth0_parts.append(clean[chunk_start:i])
++                depth0_parts.append("{}")
++                depth = 1
++                j = i + 1
++                while j < end and depth > 0:
++                    c2 = clean[j]
++                    if c2 == "{":
++                        depth += 1
++                    elif c2 == "}":
++                        depth -= 1
++                    j += 1
++                if depth != 0:
++                    chunk_start = end
++                    break
++                close_pos = j - 1
++                head = clean[stmt_start:i]
++                m = _RUST_INLINE_MOD_HEAD_REGEX.search(head)
++                if m and "macro_rules!" not in head:
++                    sub_path = prefix + (m.group(1),)
++                    inline_mods.append(sub_path)
++                    _walk(i + 1, close_pos, sub_path)
++                i = j
++                stmt_start = j
++                chunk_start = j
++                continue
++            i += 1
++        if chunk_start < end:
++            depth0_parts.append(clean[chunk_start:end])
++        if prefix:
++            depth0_text = "".join(depth0_parts)
++            for macro_name, decl_name in _RUST_INDENTED_DECL_REGEX.findall(depth0_text):
++                name = macro_name or decl_name
++                if name:
++                    inline_syms.append((prefix, name))
++
++    _walk(0, len(clean), ())
++    return inline_mods, inline_syms
++
++
+ def _split_rust_use_group(body: str) -> List[str]:
+     """Split a `{...}` group body on top-level commas (R1)."""
+     parts: List[str] = []
+@@ -1827,6 +1987,40 @@
+     return parsed["package_name"], parsed["lib_name"]
+ 
+ 
++_CARGO_DEP_SECTION_RE = re.compile(
++    r"^\s*\[(?:target\.[^\]]+\.)?(?:dev-|build-)?dependencies(?:\.([A-Za-z0-9_-]+))?\]\s*$"
++)
++_CARGO_ANY_SECTION_RE = re.compile(r"^\s*\[")
++_CARGO_DEP_KEY_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*(?:=|\.)")
++
++
++def rust_cargo_external_deps(manifest_text: str) -> Set[str]:
++    """Return normalized crate identifiers declared in Cargo dependency sections."""
++    deps: Set[str] = set()
++    in_dep_table = False
++    for raw_line in manifest_text.splitlines():
++        line = raw_line.split("#", 1)[0].strip()
++        if not line:
++            continue
++        sec_m = _CARGO_DEP_SECTION_RE.match(line)
++        if sec_m:
++            sub_dep = sec_m.group(1)
++            if sub_dep:
++                deps.add(sub_dep.replace("-", "_"))
++                in_dep_table = False
++            else:
++                in_dep_table = True
++            continue
++        if _CARGO_ANY_SECTION_RE.match(line):
++            in_dep_table = False
++            continue
++        if in_dep_table:
++            key_m = _CARGO_DEP_KEY_RE.match(line)
++            if key_m:
++                deps.add(key_m.group(1).replace("-", "_"))
++    return deps
++
++
+ _ENTRYPOINT_KIND_PRIORITY = {
+     "android_manifest": 100,
+     "ssr_bootstrap": 95,
