@@ -118,6 +118,13 @@ grep -Fq "\"review_hints\"" core/project_calibration.py
 grep -Fq "Optional review hints" core/cli/calibration_cmds.py
 python3 -m py_compile core/project_calibration.py core/cli/calibration_cmds.py
 
+apply_reviewable_overlay "project_calibration_v3"
+grep -Fq "fail-on-stale" core/cli/calibration_cmds.py
+grep -Fq "stale calibration rule" core/portable_agent.py
+grep -Fq "calibration_stale_count" core/kernel/inspection.py
+grep -Fq "# WARNING: " core/cli/common.py
+python3 -m py_compile core/cli/calibration_cmds.py core/portable_agent.py core/cli/common.py core/kernel/inspection.py core/cli/help_text.py
+
 apply_reviewable_overlay "calibration_signal_kt_rs_v1"
 grep -Fq "def kotlin_companion_fqns(" language_semantics.py
 grep -Fq "def rust_macro_export_names(" language_semantics.py
@@ -129,7 +136,7 @@ grep -Fq "def _build_proof_surface_graph_index(" core/simplification/adjudicatio
 grep -Fq "def _rs_trait_impl_spans(" core/simplification/brace_frontend.py
 python3 -m py_compile language_semantics.py core/shared_graph.py core/simplification/adjudication.py core/simplification_analyzer.py core/simplification/brace_frontend.py
 
-echo "RUNTIME_OVERLAYS_APPLIED: 11 (plw_cli_modular_v1, engine_pin_v16, solid_architecture_v3, engine_state_v8, engine_pin_v17, calibration_py_topo_v1, kotlin_extension_attribution_v1, calibration_rust_kt_topo_v1, project_calibration_v1, project_calibration_v2, calibration_signal_kt_rs_v1 on baked capsule v0.2.41)"
+echo "RUNTIME_OVERLAYS_APPLIED: 12 (plw_cli_modular_v1, engine_pin_v16, solid_architecture_v3, engine_state_v8, engine_pin_v17, calibration_py_topo_v1, kotlin_extension_attribution_v1, calibration_rust_kt_topo_v1, project_calibration_v1, project_calibration_v2, project_calibration_v3, calibration_signal_kt_rs_v1 on baked capsule v0.2.41)"
 
 # Post-unpack invariant checks on the baked runtime baseline
 grep -Fq 'plw-portable-agent-v1' core/portable_agent.py

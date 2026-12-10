@@ -1,0 +1,134 @@
+diff --git a/core/cli/calibration_cmds.py b/core/cli/calibration_cmds.py
+index 787500e..5152456 100644
+--- a/core/cli/calibration_cmds.py
++++ b/core/cli/calibration_cmds.py
+@@ -45,6 +45,12 @@
+         print("# Rules: " + (", ".join(parts) if parts else "none"))
+     if "stale_count" in payload:
+         print(f"# Stale rules: {payload['stale_count']}")
++        stale_rules = payload.get("stale_rules") or []
++        for stale in stale_rules[:15]:
++            label = stale.get("pattern") or stale.get("file_pattern") or stale.get("prefix") or ""
++            print(f"  - [{stale.get('section')}] {label} :: {stale.get('reason')}")
++        if len(stale_rules) > 15:
++            print(f"  - ... and {len(stale_rules) - 15} more stale rules")
+     if "removed_count" in payload:
+         print(f"# Removed stale rules: {payload['removed_count']}")
+     if "candidate_count" in payload:
+@@ -87,6 +93,8 @@
+     parser.add_argument("--target", default=None)
+     parser.add_argument("--added-by", default="agent", dest="added_by")
+     parser.add_argument("--allow-unmatched", action="store_true", dest="allow_unmatched")
++    parser.add_argument("--fail-on-stale", action="store_true", dest="fail_on_stale",
++                        help="status only: exit 2 when any calibration rule matches zero source files")
+     parser.add_argument("--dry-run", action="store_true", dest="dry_run")
+     parser.add_argument("--json", action="store_true", dest="as_json")
+     opts = _parse_cli_args(parser, args)
+@@ -144,7 +152,7 @@
+         cfg = state["config"]
+         rel_paths = _discover_rel_paths(root, cfg)
+         audit = audit_calibration_rules(cfg, rel_paths, scan_root=root)
+-        return _emit_calibration_result(
++        rc = _emit_calibration_result(
+             {
+                 "schema_version": "plw-calibration-status-v1",
+                 "status": "active",
+@@ -163,6 +171,12 @@
+             as_json=opts.as_json,
+             title="PLW Project Calibration",
+         )
++        # Fail-closed CI gate (opt-in): without --fail-on-stale, status stays
++        # informational (exit 0) so existing scripts and agents that parse
++        # its output do not break; with the flag, a stale rule fails loudly.
++        if opts.fail_on_stale and audit["stale_count"] > 0:
++            return 2
++        return rc
+ 
+     if op == "init":
+         state = load_project_calibration(root)
+diff --git a/core/portable_agent.py b/core/portable_agent.py
+index 3d6423b..33a4e89 100644
+--- a/core/portable_agent.py
++++ b/core/portable_agent.py
+@@ -9,7 +9,7 @@
+ import shutil
+ import sys
+ from pathlib import Path
+-from typing import Any, Dict, Optional
++from typing import Any, Dict, List, Optional
+ 
+ from core.project_calibration import (
+     audit_calibration_rules,
+@@ -473,6 +473,7 @@
+             audit = audit_calibration_rules(cfg, rels, scan_root=str(target))
+             cal_summary["total_rules"] = audit["total_rules"]
+             cal_summary["stale_count"] = audit["stale_count"]
++            cal_summary["stale_rules"] = audit["stale_rules"]
+         else:
+             cal_summary["error"] = cal_state.get("error")
+     checks = {
+@@ -486,6 +487,16 @@
+         "project_calibration_valid": True if cal_state is None else bool(cal_state.get("valid")),
+     }
+     ready = all(checks.values())
++    # Stale calibration rules warn but never fail readiness: `ready` covers
++    # the portable interface + target root only (see AGENTS.md). The failing
++    # gate for stale rules is `plw calibrate status --fail-on-stale`.
++    warnings: List[str] = []
++    for stale in cal_summary.get("stale_rules", []) or []:
++        label = stale.get("pattern") or stale.get("file_pattern") or stale.get("prefix") or ""
++        warnings.append(
++            f"stale calibration rule [{stale.get('section')}] {label} matched zero source files; "
++            "run 'plw calibrate status' to review or 'plw calibrate prune' to remove it"
++        )
+     return {
+         "schema_version": SCHEMA_VERSION,
+         "policy": POLICY,
+@@ -501,6 +512,7 @@
+         "target_root": str(target),
+         "checks": checks,
+         "project_calibration": cal_summary,
++        "warnings": warnings,
+         "target_support": target_support,
+         "runtime": {
+             "state_root": str(state_root),
+diff --git a/core/cli/common.py b/core/cli/common.py
+index 8c4b4fd..14adbff 100644
+--- a/core/cli/common.py
++++ b/core/cli/common.py
+@@ -315,6 +315,8 @@
+         print("# Topology support reason: " + str(support.get("reason", "unknown")))
+         for name, passed in (result.get("checks", {}) or {}).items():
+             print(f"# {name}: {'PASS' if passed else 'FAIL'}")
++        for warning in (result.get("warnings") or []):
++            print("# WARNING: " + str(warning))
+         browser = ((result.get("runtime") or {}).get("browser") or {})
+         print("# Chromium: " + (str(browser.get("executable")) if browser.get("available") else "optional / not found"))
+         engine = ((result.get("runtime") or {}).get("codesearch_engine") or {})
+diff --git a/core/kernel/inspection.py b/core/kernel/inspection.py
+index d8dfbe8..b06bfb5 100644
+--- a/core/kernel/inspection.py
++++ b/core/kernel/inspection.py
+@@ -220,6 +220,7 @@
+         unified_summary["calibration_valid"] = bool(cal_graph.get("valid"))
+         unified_summary["calibration_digest"] = cal_graph.get("digest")
+         unified_summary["calibrated_suppressed_count"] = cal_sup_total
++        unified_summary["calibration_stale_count"] = int(cal_graph.get("stale_count", 0) or 0)
+ 
+     if findings_limit is _CHECK_LIMIT_AUTO:
+         effective_limit: Optional[int] = (
+diff --git a/core/cli/help_text.py b/core/cli/help_text.py
+index 013781e..541872c 100644
+--- a/core/cli/help_text.py
++++ b/core/cli/help_text.py
+@@ -68,8 +68,8 @@
+ 2. Analysis, quality & context
+   plw check [root] [--analyzers a,b] [--limit N] [--all] [--compact] [--json]
+       -> Quick structural & boundary check (topo.* + hott.* by default; pass --include-perf or --analyzers perf.* to opt into coding-pattern heuristics); --json includes high+medium findings
+-  plw calibrate <status|init|add|remove|prune|suggest> [root] [--kind K] [--pattern PAT] [--reason TEXT] [--dry-run] [--json]
+-      -> Project-scoped recursive minor calibration (.plw/calibration.json: entrypoints, test helpers, aliases, ignore_dirs, bounded suppressions)
++  plw calibrate <status|init|add|remove|prune|suggest> [root] [--kind K] [--pattern PAT] [--reason TEXT] [--dry-run] [--json] [--fail-on-stale]
++      -> Project-scoped recursive minor calibration (.plw/calibration.json: entrypoints, test helpers, aliases, ignore_dirs, bounded suppressions); --fail-on-stale (status only) exits 2 when any rule matches zero source files
+   plw steer [root] [--json]
+       -> Cross-domain architectural steering guidance
+   plw simplify [root] [--reference stable-root] [--json]

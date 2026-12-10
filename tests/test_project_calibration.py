@@ -587,5 +587,85 @@ class ProjectCalibrationTests(unittest.TestCase):
             self.assertEqual(rc3, 0)
             self.assertNotIn("test/global_setup.ts", {c["pattern"] for c in json.loads(out3)["candidates"]})
 
+    def test_stale_rules_surfaced_by_status_doctor_and_check(self) -> None:
+        """F1: a calibration rule matching zero files must be visible, not silent.
+
+        `calibrate status` (human) lists the stale patterns, `--fail-on-stale`
+        exits 2 as the CI gate, `doctor` warns while staying ready, and
+        `check --json` carries `calibration_stale_count`. Pruning restores
+        the clean state on every surface.
+        """
+        with tempfile.TemporaryDirectory(prefix="plw_cal_stale_surface_") as tmp:
+            root = Path(tmp)
+            self._make_sample_repo(root)
+            self.assertEqual(_run_cli("calibrate", "init", str(root), "--json")[0], 0)
+
+            # Two stale rules: one entrypoint, one bounded suppression.
+            for kind_args in (
+                ("--kind", "entrypoint", "--pattern", "legacy/deleted_entrypoint.ts"),
+                (
+                    "--kind", "suppress", "--analyzer", "topo.orphan",
+                    "--pattern", "legacy/deleted_suppressed.ts",
+                ),
+            ):
+                rc_add, out_add = _run_cli(
+                    "calibrate", "add", str(root), *kind_args,
+                    "--reason", "Stale-rule surfacing fixture",
+                    "--allow-unmatched", "--json",
+                )
+                self.assertEqual(rc_add, 0, out_add)
+
+            # Human status lists the stale patterns, not just a count.
+            rc_h, out_h = _run_cli("calibrate", "status", str(root))
+            self.assertEqual(rc_h, 0)
+            self.assertIn("# Stale rules: 2", out_h)
+            self.assertIn("legacy/deleted_entrypoint.ts", out_h)
+            self.assertIn("legacy/deleted_suppressed.ts", out_h)
+
+            # Default status stays informational (exit 0); the gate is opt-in.
+            rc_j, out_j = _run_cli("calibrate", "status", str(root), "--json")
+            self.assertEqual(rc_j, 0)
+            self.assertEqual(json.loads(out_j)["stale_count"], 2)
+
+            # --fail-on-stale is the failing gate (human and JSON).
+            rc_f, out_f = _run_cli("calibrate", "status", str(root), "--fail-on-stale")
+            self.assertEqual(rc_f, 2)
+            self.assertIn("legacy/deleted_entrypoint.ts", out_f)
+            rc_fj, out_fj = _run_cli("calibrate", "status", str(root), "--fail-on-stale", "--json")
+            self.assertEqual(rc_fj, 2)
+            self.assertEqual(json.loads(out_fj)["stale_count"], 2)
+
+            # Doctor warns but does not fail readiness.
+            with mock.patch("sys.platform", "linux"):
+                doc = doctor(str(root))
+            self.assertTrue(doc["ready"])
+            self.assertTrue(doc["checks"]["project_calibration_valid"])
+            self.assertEqual(doc["project_calibration"]["stale_count"], 2)
+            self.assertEqual(len(doc["warnings"]), 2)
+            self.assertTrue(any("legacy/deleted_entrypoint.ts" in w for w in doc["warnings"]))
+            self.assertTrue(any("legacy/deleted_suppressed.ts" in w for w in doc["warnings"]))
+
+            rc_d, out_d = _run_cli("doctor", str(root))
+            self.assertEqual(rc_d, 0)
+            self.assertIn("WARNING", out_d)
+            self.assertIn("legacy/deleted_entrypoint.ts", out_d)
+
+            # Check carries the stale count in its summary.
+            rc_c, out_c = _run_cli("check", str(root), "--json")
+            self.assertEqual(rc_c, 0)
+            self.assertEqual(json.loads(out_c)["unified_summary"]["calibration_stale_count"], 2)
+
+            # Pruning restores the clean state on every surface.
+            self.assertEqual(_run_cli("calibrate", "prune", str(root), "--json")[0], 0)
+            self.assertEqual(_run_cli("calibrate", "status", str(root), "--fail-on-stale")[0], 0)
+            with mock.patch("sys.platform", "linux"):
+                doc_clean = doctor(str(root))
+            self.assertEqual(doc_clean["warnings"], [])
+            self.assertEqual(doc_clean["project_calibration"]["stale_count"], 0)
+            rc_c2, out_c2 = _run_cli("check", str(root), "--json")
+            self.assertEqual(rc_c2, 0)
+            self.assertEqual(json.loads(out_c2)["unified_summary"]["calibration_stale_count"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
