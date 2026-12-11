@@ -671,11 +671,30 @@ class CliErgonomicsTests(ArchitectureBaselineCase):
         with redirect_stdout(buf_human):
             plw_cli._format_check_output(sample_result, as_json=False)
         human_out = buf_human.getvalue()
-        self.assertIn("Total Files: 42 | Findings: 2", human_out)
+        self.assertIn("Files: 42", human_out)
+        self.assertIn("Observations: 2 total", human_out)
+        self.assertIn("Marked high in legacy severity: 2", human_out)
         self.assertIn("Circular dependency across 2 boundaries", human_out)
         self.assertIn("Import bypasses barrel of 'src/b'. (src/a/caller.ts)", human_out)
-        self.assertNotIn("Total Files: ?", human_out)
+        self.assertNotIn("Files: ?", human_out)
         self.assertNotIn(":  ()", human_out)
+        # Neutral presentation: human check output issues no verdict.
+        self.assertNotIn("PASS", human_out)
+        self.assertNotIn("ISSUES FOUND", human_out)
+        self.assertNotIn("violation", human_out.lower())
+
+        # Empty result stays neutral too: no PASS verdict, just the counts.
+        buf_empty = io.StringIO()
+        with redirect_stdout(buf_empty):
+            plw_cli._format_check_output(
+                {"unified_summary": {"total_files": 3, "total_findings": 0, "analyzers_failed": 0}, "findings": []},
+                as_json=False,
+            )
+        empty_out = buf_empty.getvalue()
+        self.assertIn("Observations: 0 total", empty_out)
+        self.assertIn("Marked high in legacy severity: 0", empty_out)
+        self.assertNotIn("PASS", empty_out)
+        self.assertNotIn("ISSUES FOUND", empty_out)
 
         # 2. target_resolution matches PascalCase/camelCase identifiers to kebab/snake/dotted stems across TS/Rust/Kotlin
         poly_repo = self.proj.parent / "v13_poly_target"

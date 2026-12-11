@@ -1,0 +1,90 @@
+diff --git a/core/cli/analysis_cmds.py b/core/cli/analysis_cmds.py
+--- a/core/cli/analysis_cmds.py
++++ b/core/cli/analysis_cmds.py
+@@ -235,46 +235,49 @@
+     total = summary.get("total_findings", len(findings))
+ 
+     total_files = summary.get("total_files", result.get("total_files", "?"))
+-    print(f"# [PLW Architecture & Boundary Check]")
++    map_parts = [f"Files: {total_files}"]
++    if summary.get("total_edges") is not None:
++        map_parts.append(f"Edges: {summary['total_edges']}")
++    if summary.get("entrypoint_count") is not None:
++        map_parts.append(f"Entrypoints: {summary['entrypoint_count']}")
++    if summary.get("test_file_count") is not None:
++        map_parts.append(f"Test files: {summary['test_file_count']}")
++    print("# [PLW Codebase Map — Check]")
++    print("# " + " | ".join(map_parts))
++    obs_line = (
++        f"# Observations: {total} total "
++        "(inventory kinds included; detail + legacy severity in --json)"
++    )
+     if summary.get("calibration_present"):
+-        sup_n = summary.get("calibrated_suppressed_count", 0)
+-        print(f"# Total Files: {total_files} | Findings: {total} | Calibrated Suppressed: {sup_n}")
+-    else:
+-        print(f"# Total Files: {total_files} | Findings: {total}")
++        obs_line += f" | Calibrated suppressed: {summary.get('calibrated_suppressed_count', 0)}"
++    print(obs_line)
++    if failed:
++        print(f"# Analyzers failed: {failed}")
+     print("-" * 60)
+ 
+-    critical_findings = [f for f in findings if f.get("severity") in ("critical", "high", "error")]
+-    if not critical_findings and failed == 0:
+-        print("✓ PASS: No critical architectural violations or circular imports detected.")
+-        if total > 0:
+-            by_sev = summary.get("findings_by_severity", {}) or {}
+-            parts = [f"{n} {s}" for s, n in by_sev.items() if n]
+-            detail = ", ".join(parts) if parts else f"{total} advisory"
+-            print(f"  (Note: {detail} findings present. Use --json to inspect).")
+-    else:
+-        print(f"✗ ISSUES FOUND: {len(critical_findings)} critical/high severity findings:")
+-        for f in critical_findings[:10]:
+-            sev = str(f.get("severity") or "").upper()
+-            analyzer = str(f.get("analyzer") or "")
+-            msg = str(
+-                f.get("message")
+-                or f.get("observation")
+-                or f.get("invariant")
+-                or f.get("description")
+-                or f.get("type")
+-                or ""
+-            ).strip()
+-            loc = str(f.get("file") or "").strip()
+-            if not loc:
+-                seq = f.get("cycle") if isinstance(f.get("cycle"), list) else f.get("files")
+-                if isinstance(seq, list) and seq:
+-                    loc = " -> ".join(str(item) for item in seq[:4])
+-            if loc and loc not in msg:
+-                print(f"  - [{sev}] {analyzer}: {msg} ({loc})")
+-            else:
+-                print(f"  - [{sev}] {analyzer}: {msg}")
+-        if len(critical_findings) > 10:
+-            print(f"  ... and {len(critical_findings) - 10} more.")
++    high_findings = [f for f in findings if f.get("severity") in ("critical", "high", "error")]
++    print(f"# Marked high in legacy severity: {len(high_findings)}")
++    for f in high_findings[:10]:
++        analyzer = str(f.get("analyzer") or "")
++        msg = str(
++            f.get("message")
++            or f.get("observation")
++            or f.get("invariant")
++            or f.get("description")
++            or f.get("type")
++            or ""
++        ).strip()
++        loc = str(f.get("file") or "").strip()
++        if not loc:
++            seq = f.get("cycle") if isinstance(f.get("cycle"), list) else f.get("files")
++            if isinstance(seq, list) and seq:
++                loc = " -> ".join(str(item) for item in seq[:4])
++        if loc and loc not in msg:
++            print(f"  - {analyzer}: {msg} ({loc})")
++        else:
++            print(f"  - {analyzer}: {msg}")
++    if len(high_findings) > 10:
++        print(f"  ... and {len(high_findings) - 10} more.")
+ 
+ 
+ def _format_steer_output(result: Dict[str, Any], as_json: bool = False) -> None:
