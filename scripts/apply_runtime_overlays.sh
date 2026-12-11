@@ -136,7 +136,12 @@ grep -Fq "def _build_proof_surface_graph_index(" core/simplification/adjudicatio
 grep -Fq "def _rs_trait_impl_spans(" core/simplification/brace_frontend.py
 python3 -m py_compile language_semantics.py core/shared_graph.py core/simplification/adjudication.py core/simplification_analyzer.py core/simplification/brace_frontend.py
 
-echo "RUNTIME_OVERLAYS_APPLIED: 12 (plw_cli_modular_v1, engine_pin_v16, solid_architecture_v3, engine_state_v8, engine_pin_v17, calibration_py_topo_v1, kotlin_extension_attribution_v1, calibration_rust_kt_topo_v1, project_calibration_v1, project_calibration_v2, project_calibration_v3, calibration_signal_kt_rs_v1 on baked capsule v0.2.41)"
+apply_reviewable_overlay "neutral_presentation_v1"
+grep -Fq "PLW Codebase Map" core/cli/analysis_cmds.py
+grep -Fq "Marked high in legacy severity" core/cli/analysis_cmds.py
+python3 -m py_compile core/cli/analysis_cmds.py
+
+echo "RUNTIME_OVERLAYS_APPLIED: 13 (plw_cli_modular_v1, engine_pin_v16, solid_architecture_v3, engine_state_v8, engine_pin_v17, calibration_py_topo_v1, kotlin_extension_attribution_v1, calibration_rust_kt_topo_v1, project_calibration_v1, project_calibration_v2, project_calibration_v3, calibration_signal_kt_rs_v1, neutral_presentation_v1 on baked capsule v0.2.41)"
 
 # Post-unpack invariant checks on the baked runtime baseline
 grep -Fq 'plw-portable-agent-v1' core/portable_agent.py
