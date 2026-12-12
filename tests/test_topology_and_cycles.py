@@ -43,14 +43,15 @@ class TopologyAndCyclesTests(ArchitectureBaselineCase):
             "type_shapes": {},
         }
         circ1 = analyze_circular(fig8)
-        self.assertEqual(
-            [f["cycle"] for f in circ1["findings"]],
-            [["a.ts", "c.ts", "a.ts"], ["a.ts", "b.ts", "c.ts", "a.ts"]],
-        )
+        # Stage 3: one observation per SCC, shortest runtime witness;
+        # elementary counts stay on the finding and in the summary.
+        self.assertEqual(len(circ1["findings"]), 1)
+        self.assertEqual(circ1["findings"][0]["cycle"], ["a.ts", "c.ts", "a.ts"])
+        self.assertEqual(circ1["findings"][0]["files"], ["a.ts", "b.ts", "c.ts"])
+        self.assertEqual(circ1["findings"][0]["elementary_cycle_count"], 2)
+        self.assertEqual(circ1["findings"][0]["runtime_cycle_count"], 1)
         self.assertEqual(circ1["findings"][0]["cycle_nature"], "runtime")
         self.assertEqual(circ1["findings"][0]["severity"], "high")
-        self.assertEqual(circ1["findings"][1]["cycle_nature"], "type_only")
-        self.assertEqual(circ1["findings"][1]["severity"], "low")
         self.assertEqual(circ1["summary"]["runtime_cycles"], 1)
         self.assertEqual(circ1["summary"]["type_only_cycles"], 1)
         self.assertEqual(circ1["summary"]["cyclic_scc_count"], 1)
@@ -121,8 +122,11 @@ class TopologyAndCyclesTests(ArchitectureBaselineCase):
         self.assertEqual(rk10["summary"]["total_cycles"], 64)
         self.assertEqual(rk10["summary"]["files_in_cycles"], 10)
         self.assertIn("covers_all_graph_cycles", rk10["summary"])
-        two_cycles = [f for f in rk10["findings"] if f["cycle_length"] == 2]
-        self.assertEqual(len(two_cycles), 45)
+        # Stage 3: K_10 is one SCC = one observation, witness 2-cycle.
+        self.assertEqual(len(rk10["findings"]), 1)
+        self.assertEqual(rk10["findings"][0]["cycle_length"], 2)
+        self.assertEqual(rk10["findings"][0]["elementary_cycle_count"], 64)
+        self.assertEqual(rk10["findings"][0]["scc_size"], 10)
 
         # 5. Deep 1500-node DAG & 1200-node cyclic ring+chord: zero RecursionError in both Tarjan & Johnson
         dag_v = [f"d{i:04d}.ts" for i in range(1500)]
@@ -135,7 +139,8 @@ class TopologyAndCyclesTests(ArchitectureBaselineCase):
         ring_e = [(ring_v[i], ring_v[(i + 1) % 1200]) for i in range(1200)] + [(ring_v[600], ring_v[0])]
         ring_g = {"vertices": ring_v, "edges": ring_e, "edge_natures": {}, "node_metadata": {}, "file_map": {}, "type_shapes": {}}
         r_ring = analyze_circular(ring_g)
-        self.assertEqual([f["cycle_length"] for f in r_ring["findings"]], [601, 1200])
+        self.assertEqual([f["cycle_length"] for f in r_ring["findings"]], [601])
+        self.assertEqual(r_ring["findings"][0]["elementary_cycle_count"], 2)
         self.assertEqual(r_ring["summary"]["files_in_cycles"], 1200)
         self.assertEqual(len(_cyclic_sccs(ring_v, ring_e)), 1)
 

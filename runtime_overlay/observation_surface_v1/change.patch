@@ -1,0 +1,1539 @@
+--- a/bridge/xanalyze.py
++++ b/bridge/xanalyze.py
+@@ -103,13 +103,21 @@
+         for finding in result.get("findings", []):
+             attention = _attention_level(finding)
+ 
+-            if attention == "strong":
++            ftype = finding.get("type", "")
++            if attention == "strong" or (
++                attention == "notable" and ftype == "circular_dependency"
++            ):
++                # Category strings are memory dedup identity: circular
++                # observations keep high_severity_finding even though
++                # stage-3 attention calls an existing SCC notable.
+                 storeable.append(_storeable_finding(
+                     analyzer_name, finding, "high_severity_finding"
+                 ))
+             elif attention == "notable":
+-                ftype = finding.get("type", "")
+-                if ftype in ("circular_dependency", "entrypoint_high_risk", "change_risk"):
++                if ftype in (
++                    "entrypoint_high_risk",
++                    "change_risk_without_test_path",
++                ):
+                     storeable.append(_storeable_finding(
+                         analyzer_name, finding, "critical_medium_finding"
+                     ))
+--- a/codebase/__init__.py
++++ b/codebase/__init__.py
+@@ -27,7 +27,7 @@
+ )
+ from codebase.topology_analyzers import (
+     analyze_circular as analyze_codebase_circular,
+-    analyze_risk,
++    analyze_reach,
+     query_impact,
+     query_outline,
+     query_brief,
+@@ -60,7 +60,7 @@
+     "analyze_orphan",
+     "analyze_entrypoint_impact",
+     "analyze_codebase_circular",
+-    "analyze_risk",
++    "analyze_reach",
+     "query_impact",
+     "query_outline",
+     "query_brief",
+--- a/codebase/hott_analyzers.py
++++ b/codebase/hott_analyzers.py
+@@ -276,8 +276,9 @@
+     Migrated dari boundary_sheaf_checker.py.
+     Mendeteksi boundary obstructions:
+     - boundary_without_public_api
+-    - boundary_violation (bypass barrel)
+-    - circular_boundary
++    - direct_cross_boundary_import (bypass barrel; legacy type
++      boundary_violation kept as type_aliases for one release)
++    - circular_boundary (one observation per boundary SCC)
+     """
+     findings: List[Dict[str, Any]] = []
+     boundaries = shared_graph.get("boundaries", {})
+@@ -317,7 +318,7 @@
+     # Track boundaries yang diimpor cross-boundary
+     cross_boundary_targets: Dict[str, Set[str]] = {}  # target_boundary -> set of source_boundaries
+ 
+-    # --- Deteksi boundary_violation dan kumpulkan cross-boundary info ---
++    # --- Deteksi direct_cross_boundary_import + cross-boundary info ---
+     for src_file, targets in sorted(resolved_imports.items()):
+         if _is_sheaf_test_file(src_file) or src_file in barrel_files:
+             continue
+@@ -350,17 +351,20 @@
+                 )
+                 if not is_via_barrel:
+                     findings.append({
+-                        "type": "boundary_violation",
++                        "type": "direct_cross_boundary_import",
++                        "type_aliases": ["boundary_violation"],
+                         "severity": "high",
+                         "file": src_file,
+                         "source_boundary": src_boundary,
+                         "target_file": tgt_file,
+                         "target_boundary": tgt_boundary,
+                         "observation": (
+-                            f"Import from '{src_boundary}' bypasses barrel of "
+-                            f"'{tgt_boundary}' — accesses '{tgt_file}' directly."
++                            f"Direct cross-boundary import from '{src_boundary}' "
++                            f"to '{tgt_file}' in '{tgt_boundary}', bypassing "
++                            f"its declared barrel. No boundary policy is "
++                            f"declared unless the project states one."
+                         ),
+-                        "invariant": "H1_encapsulation_leak",
++                        "invariant": "H1_direct_cross_boundary_import",
+                     })
+ 
+     # --- Deteksi boundary_without_public_api ---
+@@ -406,49 +410,87 @@
+                     boundary_graph[src_boundary] = set()
+                 boundary_graph[src_boundary].add(tgt_boundary)
+ 
+-    # DFS cycle detection
+-    visited: Set[str] = set()
+-    rec_stack: Set[str] = set()
+-    cycles_found: List[List[str]] = []
+-
+-    def _dfs(node: str, path: List[str]) -> None:
+-        visited.add(node)
+-        rec_stack.add(node)
+-        path.append(node)
+-
+-        for neighbor in sorted(boundary_graph.get(node, set())):
+-            if neighbor not in visited:
+-                _dfs(neighbor, path)
+-            elif neighbor in rec_stack:
+-                cycle_start = path.index(neighbor)
+-                cycle = path[cycle_start:] + [neighbor]
+-                cycles_found.append(cycle)
+-
+-        path.pop()
+-        rec_stack.discard(node)
+-
+-    for node in sorted(boundary_graph.keys()):
+-        if node not in visited:
+-            _dfs(node, [])
+-
+-    seen_cycles: Set[str] = set()
+-    for cycle in cycles_found:
+-        min_idx = cycle.index(min(cycle[:-1]))
+-        normalized = cycle[min_idx:] + cycle[1:min_idx + 1]
+-        cycle_key = " -> ".join(normalized)
+-        if cycle_key not in seen_cycles:
+-            seen_cycles.add(cycle_key)
+-            findings.append({
+-                "type": "circular_boundary",
+-                "severity": "high",
+-                "cycle": normalized,
+-                "cycle_length": len(normalized) - 1,
+-                "observation": (
+-                    f"Circular dependency across {len(normalized) - 1} boundaries: "
+-                    f"{cycle_key}"
+-                ),
+-                "invariant": "H1_coboundary_cycle",
+-            })
++    # One observation per boundary SCC (stage 3): permutations of one
++    # component are one measured fact. Witness = shortest cycle found
++    # by DFS inside the component.
++    def _boundary_sccs(graph: Dict[str, Set[str]]) -> List[List[str]]:
++        index_counter = [0]
++        stack: List[str] = []
++        lowlink: Dict[str, int] = {}
++        index: Dict[str, int] = {}
++        on_stack: Set[str] = set()
++        result: List[List[str]] = []
++
++        def strongconnect(node: str) -> None:
++            index[node] = index_counter[0]
++            lowlink[node] = index_counter[0]
++            index_counter[0] += 1
++            stack.append(node)
++            on_stack.add(node)
++            for neighbor in sorted(graph.get(node, set())):
++                if neighbor not in index:
++                    strongconnect(neighbor)
++                    lowlink[node] = min(lowlink[node], lowlink[neighbor])
++                elif neighbor in on_stack:
++                    lowlink[node] = min(lowlink[node], index[neighbor])
++            if lowlink[node] == index[node]:
++                component = []
++                while True:
++                    member = stack.pop()
++                    on_stack.discard(member)
++                    component.append(member)
++                    if member == node:
++                        break
++                result.append(sorted(component))
++
++        for node in sorted(graph.keys()):
++            if node not in index:
++                strongconnect(node)
++        return result
++
++    def _witness_cycle(
++        component: List[str], graph: Dict[str, Set[str]]
++    ) -> List[str]:
++        members = set(component)
++        best: List[str] = []
++
++        def dfs(node: str, path: List[str]) -> None:
++            nonlocal best
++            for neighbor in sorted(graph.get(node, set()) & members):
++                if neighbor == path[0] and len(path) >= 2:
++                    cycle = path + [neighbor]
++                    if not best or len(cycle) < len(best):
++                        best = cycle
++                elif neighbor not in path and (
++                    not best or len(path) + 1 < len(best)
++                ):
++                    dfs(neighbor, path + [neighbor])
++
++        for start_node in component:
++            dfs(start_node, [start_node])
++        return best or (component + [component[0]])
++
++    for component in _boundary_sccs(boundary_graph):
++        self_loop = (
++            len(component) == 1
++            and component[0] in boundary_graph.get(component[0], set())
++        )
++        if len(component) < 2 and not self_loop:
++            continue
++        witness = _witness_cycle(component, boundary_graph)
++        findings.append({
++            "type": "circular_boundary",
++            "severity": "high",
++            "cycle": witness,
++            "cycle_length": len(witness) - 1,
++            "boundaries": component,
++            "observation": (
++                f"Circular boundary structure in one SCC "
++                f"({len(component)} boundaries: {', '.join(component)}); "
++                f"witness: {' -> '.join(witness)}"
++            ),
++            "invariant": "H1_coboundary_cycle",
++        })
+ 
+     severity_order = {"high": 0, "medium": 1, "low": 2}
+     findings.sort(key=lambda f: (severity_order.get(f["severity"], 3), f.get("type", "")))
+@@ -461,7 +503,9 @@
+             "total_obstructions": len(findings),
+             "total_findings": len(findings),
+             "by_type": {
+-                "boundary_violation": sum(1 for f in findings if f["type"] == "boundary_violation"),
++                "direct_cross_boundary_import": sum(1 for f in findings if f["type"] == "direct_cross_boundary_import"),
++                # One-release alias of the renamed type, same count.
++                "boundary_violation": sum(1 for f in findings if f["type"] == "direct_cross_boundary_import"),
+                 "boundary_without_public_api": sum(1 for f in findings if f["type"] == "boundary_without_public_api"),
+                 "circular_boundary": sum(1 for f in findings if f["type"] == "circular_boundary"),
+             },
+--- a/codebase/topology_analyzers.py
++++ b/codebase/topology_analyzers.py
+@@ -4,7 +4,7 @@
+ 
+ Migrated dari file_scanner.py:
+ - Circular dependency detection  → topo.circular  (global, registry)
+-- Change risk advisory           → topo.risk      (global, registry)
++- Dependency reach inventory     → topo.reach     (global, registry)
+ - Impact analysis                → query_impact   (targeted, kernel)
+ - File outline extraction        → query_outline  (targeted, kernel)
+ - Brief (outline + impact)       → query_brief    (targeted, kernel)
+@@ -77,65 +77,134 @@
+     files_in_cycles: List[str] = cycle_meta["files_in_cycles"]
+     truncated: bool = bool(cycle_meta["truncated"])
+ 
+-    findings: List[Dict[str, Any]] = []
+-    for cycle_nodes in detected_cycles:
+-        normalized = cycle_nodes[:-1]
+-        if not normalized:
+-            continue
++    # One observation per cyclic SCC (stage 3): elementary-cycle
++    # permutations of one component are one measured fact, with the
++    # shortest runtime cycle as witness. Enumerated cycle counts stay
++    # in the summary and on the finding.
++    _adj_v, _adj, _loops = _build_directed_adjacency(shared_graph)
++    scc_components = find_cyclic_sccs(_adj_v, _adj, _loops)
++    scc_of: Dict[str, int] = {}
++    for idx, component in enumerate(scc_components):
++        for member in component:
++            scc_of[member] = idx
+ 
+-        # Determine cycle nature based on constituent edges.
+-        # An edge is marked "type_only" only when 100% of imports on that edge are
+-        # compiler-elided (TS `import type` / Python `if TYPE_CHECKING:`). Thus if
+-        # ANY edge in the cycle is type_only, the runtime import graph is acyclic
+-        # along this cycle (no runtime circular execution risk).
+-        cycle_edge_natures = [
++    def _cycle_nature(cycle_nodes: List[str]) -> Tuple[bool, int, int]:
++        natures = [
+             edge_natures.get(f"{cycle_nodes[i]} -> {cycle_nodes[i + 1]}", "runtime")
+             for i in range(len(cycle_nodes) - 1)
+         ]
+-        type_only_edge_count = sum(1 for n in cycle_edge_natures if n == "type_only")
+-        runtime_edge_count = len(cycle_edge_natures) - type_only_edge_count
+-        is_type_only = bool(cycle_edge_natures) and type_only_edge_count > 0
+-        severity = "low" if is_type_only else "high"
+-        cycle_nature = "type_only" if is_type_only else "runtime"
++        type_only = sum(1 for n in natures if n == "type_only")
++        # Any type-only edge breaks runtime circularity along the cycle
++        # (compiler-elided import), as before.
++        return bool(natures) and type_only > 0, type_only, len(natures) - type_only
+ 
++    cycles_by_scc: Dict[int, List[List[str]]] = {}
++    for cycle_nodes in detected_cycles:
++        if len(cycle_nodes) < 2:
++            continue
++        idx = scc_of.get(cycle_nodes[0])
++        if idx is not None:
++            cycles_by_scc.setdefault(idx, []).append(cycle_nodes)
++
++    findings: List[Dict[str, Any]] = []
++    for idx, component in enumerate(scc_components):
++        member_cycles = cycles_by_scc.get(idx, [])
++        runtime_cycles = [
++            c for c in member_cycles if not _cycle_nature(c)[0]
++        ]
++        witness_pool = runtime_cycles or member_cycles
++        if witness_pool:
++            witness = min(
++                witness_pool, key=lambda c: (len(c) - 1, tuple(c[:-1]))
++            )
++            witness_kind = "cycle"
++            is_type_only, type_only_count, runtime_count = _cycle_nature(
++                witness
++            )
++            if not runtime_cycles and member_cycles:
++                is_type_only = True
++            cycle_nature = "type_only" if is_type_only else "runtime"
++        else:
++            # SCC known cyclic but enumeration truncated before any
++            # cycle of this component was listed. The component is
++            # NOT a witness path: consecutive members may have no
++            # edge between them. Label it component, claim no cycle
++            # path and no runtime/type-only nature.
++            witness = []
++            witness_kind = "component"
++            is_type_only = False
++            type_only_count = 0
++            runtime_count = 0
++            cycle_nature = "unknown_enumeration_truncated"
++        severity = "low" if is_type_only else "high"
++        if witness_kind == "component":
++            observation = (
++                f"Circular dependency in one SCC ({len(component)} "
++                f"files, cycle enumeration truncated before any cycle "
++                f"of this component was listed); component: "
++                f"{', '.join(sorted(component))}"
++            )
++        elif is_type_only:
++            observation = (
++                f"Type-only circular dependency in one SCC "
++                f"({len(component)} files, {len(member_cycles)} elementary "
++                f"cycle(s)); witness: {' -> '.join(witness)} "
++                f"[compiler-elided, no runtime crash risk]"
++            )
++        else:
++            observation = (
++                f"Circular dependency in one SCC ({len(component)} "
++                f"files, {len(member_cycles)} elementary cycle(s)); "
++                f"witness: {' -> '.join(witness)}"
++            )
+         findings.append({
+             "type": "circular_dependency",
+             "severity": severity,
+             "cycle_nature": cycle_nature,
+             "is_type_only": is_type_only,
+-            "type_only_edge_count": type_only_edge_count,
+-            "runtime_edge_count": runtime_edge_count,
+-            "cycle": cycle_nodes,
+-            "cycle_length": len(normalized),
+-            "files": normalized,
+-            "observation": (
+-                (
+-                    f"Type-only circular dependency ({len(normalized)} files): "
+-                    f"{' -> '.join(cycle_nodes)} [compiler-elided, no runtime crash risk]"
+-                ) if is_type_only else (
+-                    f"Circular dependency ({len(normalized)} files): "
+-                    f"{' -> '.join(cycle_nodes)}"
+-                )
+-            ),
++            "type_only_edge_count": type_only_count,
++            "runtime_edge_count": runtime_count,
++            "cycle": witness,
++            "cycle_length": len(witness) - 1 if witness else 0,
++            "witness_kind": witness_kind,
++            "component": sorted(component),
++            "files": sorted(component),
++            "scc_size": len(component),
++            "elementary_cycle_count": len(member_cycles),
++            "runtime_cycle_count": len(runtime_cycles),
++            "observation": observation,
+         })
+ 
+     findings.sort(key=lambda f: (f["cycle_length"], tuple(f["files"])))
+ 
+-    # Cycle-Break Advisory
+-    ordered_cycles = [f["cycle"] for f in findings]
+-    break_advisory_data = compute_cycle_break_advisory(shared_graph, ordered_cycles)
++    # Cycle-Break Advisory over ALL elementary cycles (a cut must
++    # cover every permutation, not only SCC witnesses); each SCC
++    # finding carries the advisory of its witness cycle.
++    break_advisory_data = compute_cycle_break_advisory(
++        shared_graph, detected_cycles
++    )
+     cycle_advisories = break_advisory_data.get("advisories_by_cycle", [])
+-
+-    for idx, f in enumerate(findings):
+-        if idx < len(cycle_advisories):
+-            adv = cycle_advisories[idx]
++    advisory_by_cycle = {
++        tuple(cycle): adv
++        for cycle, adv in zip(detected_cycles, cycle_advisories)
++    }
++    for f in findings:
++        adv = advisory_by_cycle.get(tuple(f["cycle"]))
++        if adv:
+             f["break_advisory"] = adv.get("recommended_cut")
+             f["candidate_edges"] = adv.get("candidate_edges", [])
+ 
+     summary: Dict[str, Any] = {
+-        "total_cycles": len(findings),
+-        "runtime_cycles": sum(1 for f in findings if f.get("cycle_nature") == "runtime"),
+-        "type_only_cycles": sum(1 for f in findings if f.get("cycle_nature") == "type_only"),
++        "total_cycles": len(detected_cycles),
++        "runtime_cycles": sum(
++            f.get("runtime_cycle_count", 0) for f in findings
++        ),
++        "type_only_cycles": sum(
++            f.get("elementary_cycle_count", 0)
++            - f.get("runtime_cycle_count", 0)
++            for f in findings
++        ),
++        "scc_observation_count": len(findings),
+         "files_in_cycles": len(files_in_cycles),
+         "cyclic_scc_count": len(cyclic_sccs),
+         "truncated": truncated,
+@@ -228,101 +297,170 @@
+ 
+ 
+ # ============================================================
+-# topo.risk — Change Risk Advisory (GLOBAL)
++# topo.reach — Dependency Reach Inventory (GLOBAL)
+ # ============================================================
+ 
+-def analyze_risk(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
+-    """
+-    Hitung change risk level untuk semua file.
+-    Menggunakan fan_in, entrypoint status, dan proximity ke entrypoint.
+-    """
+-    findings: List[Dict[str, Any]] = []
+-    node_metadata = shared_graph.get("node_metadata", {})
+-    edges = shared_graph.get("edges", [])
+-
+-    # Build reverse adjacency (who imports this file)
+-    importers: Dict[str, List[str]] = {}
+-    for src, tgt in edges:
+-        importers.setdefault(tgt, []).append(src)
++# Declared hub threshold for the inventory hub list. A measurement
++# label, not a verdict: every file's reach row is published below it.
++REACH_HUB_FAN_IN = 4
+ 
+-    # Get entrypoints
+-    entrypoints = {
+-        fp for fp, meta in node_metadata.items()
+-        if meta.get("is_entrypoint")
+-    }
+ 
+-    for fp in sorted(node_metadata.keys()):
+-        meta = node_metadata[fp]
++def reach_rows(shared_graph: Dict[str, Any]) -> List[Dict[str, Any]]:
++    """Reach row for every file: the map facts topo.risk used to judge.
++
++    fan_in splits by importer kind (production vs test) so a hub held
++    up only by tests reads differently from a production hub.
++    has_test_path is static import reachability from any test file
++    (or the file being a test / carrying inline tests), not coverage.
++    """
++    metadata = shared_graph.get("node_metadata", {})
++    edges = [tuple(e) for e in shared_graph.get("edges", [])]
++    forward: Dict[str, Set[str]] = {}
++    fan_in_production: Dict[str, int] = {}
++    fan_in_test: Dict[str, int] = {}
++    for src, tgt in edges:
++        forward.setdefault(src, set()).add(tgt)
++        if metadata.get(src, {}).get("is_test"):
++            fan_in_test[tgt] = fan_in_test.get(tgt, 0) + 1
++        else:
++            fan_in_production[tgt] = fan_in_production.get(tgt, 0) + 1
+ 
+-        if meta.get("is_test"):
+-            continue
++    reachable_from_tests: Set[str] = set()
++    queue = [
++        fp for fp, meta in metadata.items()
++        if meta.get("is_test") or meta.get("has_inline_tests")
++    ]
++    reachable_from_tests.update(queue)
++    cursor = 0
++    while cursor < len(queue):
++        node = queue[cursor]
++        cursor += 1
++        for neighbor in sorted(forward.get(node, set())):
++            if neighbor not in reachable_from_tests:
++                reachable_from_tests.add(neighbor)
++                queue.append(neighbor)
++
++    rows: List[Dict[str, Any]] = []
++    for fp in sorted(metadata.keys()):
++        meta = metadata[fp]
++        rows.append({
++            "type": "dependency_reach",
++            "severity": "info",
++            "file": fp,
++            "fan_in": meta.get("fan_in", 0),
++            "fan_out": meta.get("fan_out", 0),
++            "fan_in_production": fan_in_production.get(fp, 0),
++            "fan_in_test": fan_in_test.get(fp, 0),
++            "fan_in_ambiguous": meta.get("fan_in_ambiguous", 0),
++            "is_entrypoint": bool(meta.get("is_entrypoint")),
++            "is_test": bool(meta.get("is_test")),
++            "has_test_path": fp in reachable_from_tests,
++        })
++    return rows
+ 
+-        fan_in = meta.get("fan_in", 0)
+-        fan_out = meta.get("fan_out", 0)
+-        is_ep = meta.get("is_entrypoint", False)
+-
+-        risk_score = 0
+-        reasons: List[str] = []
+-
+-        if is_ep:
+-            risk_score += 3
+-            reasons.append("is_entrypoint")
+-
+-        if fan_in >= 3:
+-            risk_score += 2
+-            reasons.append("high_fan_in")
+-        elif fan_in >= 1:
+-            risk_score += 1
+-            reasons.append("has_dependents")
+-
+-        # Check apakah entrypoint mengimpor file ini langsung
+-        direct_importers = importers.get(fp, [])
+-        ep_importers = [i for i in direct_importers if i in entrypoints]
+-        if ep_importers:
+-            risk_score += 2
+-            reasons.append("imported_by_entrypoint")
+-
+-        # Classify
+-        if risk_score >= 5:
+-            level = "high"
+-        elif risk_score >= 2:
+-            level = "medium"
+-        else:
+-            level = "low"
+ 
+-        if risk_score > 0:
+-            findings.append({
+-                "type": "change_risk",
+-                "severity": level,
+-                "file": fp,
+-                "risk_level": level,
+-                "risk_score": risk_score,
+-                "reasons": reasons,
+-                "fan_in": fan_in,
+-                "fan_out": fan_out,
+-                "is_entrypoint": is_ep,
+-                "observation": (
+-                    f"File '{fp}': {level} change risk "
+-                    f"(score={risk_score}, {', '.join(reasons)})."
+-                ),
+-            })
++def analyze_reach(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
++    """Dependency reach inventory for every file (stage 3).
+ 
+-    findings.sort(key=lambda f: (-f["risk_score"], f["file"]))
++    Replaces topo.risk: no per-file finding, no score, no verdict.
++    Rows travel through `findings` so enrichment classifies them as
++    inventory; consumers read them from `inventory` / check `reach`.
++    """
++    rows = reach_rows(shared_graph)
+ 
++    def _distribution(key: str) -> Dict[str, int]:
++        buckets = {"0": 0, "1": 0, "2": 0, "3": 0, "4-7": 0, "8+": 0}
++        for row in rows:
++            value = row[key]
++            if value >= 8:
++                buckets["8+"] += 1
++            elif value >= 4:
++                buckets["4-7"] += 1
++            else:
++                buckets[str(value)] += 1
++        return buckets
++
++    hubs = [
++        {"file": row["file"], "fan_in": row["fan_in"], "fan_out": row["fan_out"]}
++        for row in sorted(rows, key=lambda r: (-r["fan_in"], r["file"]))
++        if row["fan_in"] >= REACH_HUB_FAN_IN
++    ]
+     return {
+-        "analyzer": "topo.risk",
+-        "findings": findings,
++        "analyzer": "topo.reach",
++        "findings": rows,
+         "summary": {
+-            "total_assessed": len([
+-                m for m in node_metadata.values() if not m.get("is_test")
+-            ]),
+-            "high_risk": sum(1 for f in findings if f["risk_level"] == "high"),
+-            "medium_risk": sum(1 for f in findings if f["risk_level"] == "medium"),
+-            "low_risk": sum(1 for f in findings if f["risk_level"] == "low"),
++            "total_files": len(rows),
++            "hub_fan_in_threshold": REACH_HUB_FAN_IN,
++            "hubs": hubs,
++            "fan_in_distribution": _distribution("fan_in"),
++            "fan_out_distribution": _distribution("fan_out"),
++            "entrypoint_count": sum(1 for r in rows if r["is_entrypoint"]),
++            "isolated_entrypoints": sorted(
++                r["file"] for r in rows
++                if r["is_entrypoint"] and r["fan_in"] == 0 and r["fan_out"] == 0
++            ),
++            "without_test_path_count": sum(
++                1 for r in rows if not r["is_test"] and not r["has_test_path"]
++            ),
+         },
+     }
+ 
+ 
++def reach_delta(
++    before_rows: List[Dict[str, Any]],
++    after_rows: List[Dict[str, Any]],
++) -> Dict[str, Any]:
++    """Delta between two reach inventories (base -> head).
++
++    This is where the old topo.risk tripwires now live: a new isolated
++    entrypoint, a fan_in jump, a test path appearing or vanishing —
++    read as measured change, not as a per-file verdict.
++    """
++    before = {row["file"]: row for row in before_rows}
++    after = {row["file"]: row for row in after_rows}
++    changed = []
++    for fp in sorted(set(before) & set(after)):
++        old, new = before[fp], after[fp]
++        delta = {
++            "file": fp,
++            "fan_in_before": old["fan_in"],
++            "fan_in_after": new["fan_in"],
++            "fan_out_before": old["fan_out"],
++            "fan_out_after": new["fan_out"],
++            "entrypoint_before": old["is_entrypoint"],
++            "entrypoint_after": new["is_entrypoint"],
++            "has_test_path_before": old["has_test_path"],
++            "has_test_path_after": new["has_test_path"],
++        }
++        if (
++            delta["fan_in_before"] != delta["fan_in_after"]
++            or delta["fan_out_before"] != delta["fan_out_after"]
++            or delta["entrypoint_before"] != delta["entrypoint_after"]
++            or delta["has_test_path_before"] != delta["has_test_path_after"]
++        ):
++            changed.append(delta)
++    new_files = sorted(set(after) - set(before))
++    return {
++        "new_files": new_files,
++        "removed_files": sorted(set(before) - set(after)),
++        "changed": changed,
++        "new_isolated_entrypoints": sorted(
++            fp for fp in new_files
++            if after[fp]["is_entrypoint"]
++            and after[fp]["fan_in"] == 0
++            and after[fp]["fan_out"] == 0
++        ),
++        "test_path_lost": sorted(
++            d["file"] for d in changed
++            if d["has_test_path_before"] and not d["has_test_path_after"]
++        ),
++        "test_path_gained": sorted(
++            d["file"] for d in changed
++            if not d["has_test_path_before"] and d["has_test_path_after"]
++        ),
++    }
++
++
+ # ============================================================
+ # topo.test_reachability — Static Test Import Topology
+ # ============================================================
+--- a/core/adaptive_work.py
++++ b/core/adaptive_work.py
+@@ -85,7 +85,7 @@
+ _GOAL_ANALYZERS = {
+     "understand": (),
+     "change": (
+-        "topo.risk",
++        "topo.reach",
+         "topo.circular",
+         "topo.test_reachability",
+         "hott.sheaf",
+@@ -94,7 +94,7 @@
+         "topo.orphan",
+         "topo.entrypoint",
+         "topo.circular",
+-        "topo.risk",
++        "topo.reach",
+         "topo.test_reachability",
+         "hott.isomorphism",
+         "hott.sheaf",
+@@ -106,9 +106,9 @@
+         "perf.deopt",
+         "perf.gc",
+         "perf.cache",
+-        "topo.risk",
++        "topo.reach",
+     ),
+-    "runtime": ("topo.entrypoint", "topo.test_reachability", "topo.risk"),
++    "runtime": ("topo.entrypoint", "topo.test_reachability", "topo.reach"),
+     "history": (),
+ }
+ 
+--- a/core/analyzer_registry.py
++++ b/core/analyzer_registry.py
+@@ -20,7 +20,7 @@
+ try:
+     from codebase.topology_analyzers import (
+         analyze_circular,
+-        analyze_risk,
++        analyze_reach,
+         analyze_test_reachability,
+     )
+     TOPO_ANALYZERS_AVAILABLE = True
+@@ -28,7 +28,7 @@
+     try:
+         from topology_analyzers import (
+             analyze_circular,
+-            analyze_risk,
++            analyze_reach,
+             analyze_test_reachability,
+         )
+         TOPO_ANALYZERS_AVAILABLE = True
+@@ -183,7 +183,7 @@
+ 
+ if TOPO_ANALYZERS_AVAILABLE:
+     register_analyzer("topo.circular", analyze_circular, "Deteksi circular import dependencies (cycle basis)", "topology")
+-    register_analyzer("topo.risk", analyze_risk, "Evaluasi change risk per file (fan-in, boundary, entrypoint)", "topology")
++    register_analyzer("topo.reach", analyze_reach, "Inventaris dependency reach semua file (fan_in/fan_out, entrypoint, jalur tes)", "topology")
+     register_analyzer(
+         "topo.test_reachability",
+         analyze_test_reachability,
+--- a/core/cli/analysis_cmds.py
++++ b/core/cli/analysis_cmds.py
+@@ -16,6 +16,16 @@
+ )
+ 
+ 
++def _attention_level_of(finding: Dict[str, Any]) -> str:
++    attention = finding.get("attention")
++    if isinstance(attention, dict) and attention.get("level"):
++        return str(attention["level"])
++    return {
++        "critical": "strong", "high": "strong", "error": "strong",
++        "medium": "notable",
++    }.get(str(finding.get("severity", "info")), "none")
++
++
+ def _format_context_output(result: Dict[str, Any], as_json: bool = False) -> None:
+     if as_json or "error" in result:
+         print(json.dumps(result, indent=2))
+@@ -244,9 +254,14 @@
+         map_parts.append(f"Test files: {summary['test_file_count']}")
+     print("# [PLW Codebase Map — Check]")
+     print("# " + " | ".join(map_parts))
++    surface = summary.get("observation_surface", {})
++    by_attention = surface.get("findings_by_attention", {})
+     obs_line = (
+         f"# Observations: {total} total "
+-        "(inventory kinds included; detail + legacy severity in --json)"
++        f"(strong {by_attention.get('strong', 0)}, "
++        f"notable {by_attention.get('notable', 0)}; "
++        f"inventory {surface.get('inventory_count', 0)} excluded; "
++        "detail in --json)"
+     )
+     if summary.get("calibration_present"):
+         obs_line += f" | Calibrated suppressed: {summary.get('calibrated_suppressed_count', 0)}"
+@@ -255,16 +270,19 @@
+         print(f"# Analyzers failed: {failed}")
+     print("-" * 60)
+ 
+-    high_findings = [f for f in findings if f.get("severity") in ("critical", "high", "error")]
+-    print(f"# Marked high in legacy severity: {len(high_findings)}")
++    high_findings = [
++        f for f in findings if _attention_level_of(f) == "strong"
++    ]
++    print(f"# Strong attention (combination rules): {len(high_findings)}")
+     for f in high_findings[:10]:
+         analyzer = str(f.get("analyzer") or "")
++        # Never fall back to the raw type name: legacy type strings
++        # (boundary_violation) must not leak into human output.
+         msg = str(
+             f.get("message")
+             or f.get("observation")
+             or f.get("invariant")
+             or f.get("description")
+-            or f.get("type")
+             or ""
+         ).strip()
+         loc = str(f.get("file") or "").strip()
+--- a/core/kernel/inspection.py
++++ b/core/kernel/inspection.py
+@@ -5,7 +5,9 @@
+ import os
+ from typing import Any, Dict, List, Optional
+ 
++from core.observation_schema import attention_level as _attention_level
+ from core.observation_schema import enrich_correlations as _enrich_correlations
++from core.observation_schema import enrich_findings as _enrich_findings
+ from core.kernel import runtime as _rt
+ from core.kernel.runtime import (
+     CODEBASE_SCHEMA_VERSION,
+@@ -80,12 +82,32 @@
+         )
+     except ValueError as exc:
+         return _kernel_error("invalid_topology_request", str(exc))
++    # Full per-file reach inventory (stage 3): topology used to expose
++    # only top-N hubs; the map now carries every file's reach row.
++    reach: List[Dict[str, Any]] = []
++    try:
++        from codebase.topology_analyzers import reach_rows as _reach_rows
++    except ImportError:
++        try:
++            from topology_analyzers import reach_rows as _reach_rows
++        except ImportError:
++            _reach_rows = None
++    if _reach_rows is not None:
++        # Same enrichment as check's reach inventory: stable
++        # observation_id + observation_class + attention, so delta
++        # consumers read topology and check rows identically.
++        reach = _enrich_findings(
++            "topo.reach",
++            {"findings": [], "inventory": _reach_rows(graph)},
++            graph,
++        ).get("inventory", [])
+     return {
+         "schema_version": "4.3.0-target-topology",
+         "mode": "topology",
+         "scan_root": scan_root,
+         "graph_cache": graph.get("cache", {}),
+         "target_orientation": orientation,
++        "reach": reach,
+         "authority": {
+             "read_only": True,
+             "selects_PLW_capability": False,
+@@ -173,7 +195,7 @@
+     if output_mode == "graph":
+         graph_output = {k: v for k, v in shared_graph.items() if k != "file_map"}
+         return {
+-            "schema_version": "3.0.0-kernel",
++            "schema_version": "4.0.0-kernel",
+             "mode": "graph",
+             "scan_root": scan_root,
+             "graph_cache": shared_graph.get("cache", {}),
+@@ -202,6 +224,7 @@
+             for r in analyzer_output.get("results", {}).values()
+         ),
+         "findings_by_severity": _count_findings_by_severity(analyzer_output),
++        **_observation_surface_summary(analyzer_output),
+         "analyzers_run": analyzer_output.get("analyzers_run", 0),
+         "analyzers_failed": analyzer_output.get("analyzers_failed", 0),
+         "analyzer_errors": analyzer_output.get("errors", {}),
+@@ -240,6 +263,24 @@
+             )
+             if rule.get("file_pattern") not in _file_stale_patterns
+         ]
++        # Suppression rules naming an analyzer that no longer exists
++        # (e.g. topo.risk, removed in stage 3) match zero findings by
++        # construction: stale, stated instead of silently inert.
++        _ran_analyzers = set(analyzer_output.get("results", {}).keys())
++        for rule in cal_graph.get("suppress_findings") or []:
++            if not isinstance(rule, dict):
++                continue
++            if rule.get("analyzer") in _ran_analyzers:
++                continue
++            if rule.get("file_pattern") in _file_stale_patterns:
++                continue
++            cal_suppression_stale_rules.append({
++                "section": "suppress_findings",
++                "analyzer": rule.get("analyzer"),
++                "file_pattern": rule.get("file_pattern"),
++                "rule_type": rule.get("rule_type"),
++                "reason": "matched_zero_findings",
++            })
+         unified_summary["calibration_present"] = True
+         unified_summary["calibration_valid"] = bool(cal_graph.get("valid"))
+         unified_summary["calibration_digest"] = cal_graph.get("digest")
+@@ -277,7 +318,9 @@
+         analyzer_cache = raw_analyzer_cache
+ 
+     base: Dict[str, Any] = {
+-        "schema_version": "3.0.0-kernel",
++        # Stage 3 schema bump: total_findings excludes inventory and
++        # per-file reach; counts are not comparable with 3.0.0-kernel.
++        "schema_version": "4.0.0-kernel",
+         "mode": "analyze",
+         "output_mode": output_mode,
+         "scan_root": scan_root,
+@@ -296,6 +339,21 @@
+         )
+         base["findings"] = top_findings
+         base["findings_truncated"] = findings_truncated
++        # Explicit surfaces the auditor used to dig out of the cache:
++        # orphan files and the full per-file reach inventory.
++        base["orphan_files"] = sorted(
++            f.get("file")
++            for f in (
++                analyzer_output.get("results", {})
++                .get("topo.orphan", {})
++                .get("findings", [])
++            )
++            if f.get("file")
++        )
++        reach_result = analyzer_output.get("results", {}).get("topo.reach", {})
++        if isinstance(reach_result, dict) and reach_result.get("inventory"):
++            base["reach"] = reach_result["inventory"]
++            base["reach_summary"] = reach_result.get("summary", {})
+         if compact:
+             base["detail_contract"] = {
+                 "compact": True,
+@@ -323,6 +381,38 @@
+         return base
+ 
+ 
++def _observation_surface_summary(
++    analyzer_output: Dict[str, Any],
++) -> Dict[str, Any]:
++    """Stage-3 counts: findings exclude inventory; attention is the
++    declared-rule signal, severity stays legacy until stage 4."""
++    by_attention = {"strong": 0, "notable": 0, "none": 0}
++    by_type: Dict[str, int] = {}
++    inventory_count = 0
++    for result in analyzer_output.get("results", {}).values():
++        if not isinstance(result, dict):
++            continue
++        inventory_count += len(result.get("inventory") or [])
++        for finding in result.get("findings", []):
++            level = _attention_level(finding)
++            if level in by_attention:
++                by_attention[level] += 1
++            ftype = str(finding.get("type", "unknown"))
++            by_type[ftype] = by_type.get(ftype, 0) + 1
++    return {
++        "observation_surface": {
++            "total_findings_meaning": (
++                "observations only; inventory kinds and per-file reach "
++                "excluded (schema 4.0.0-kernel, not comparable with "
++                "3.0.0-kernel totals)"
++            ),
++            "inventory_count": inventory_count,
++            "findings_by_attention": by_attention,
++            "findings_by_type": dict(sorted(by_type.items())),
++        },
++    }
++
++
+ def _count_findings_by_severity(analyzer_output: Dict[str, Any]) -> Dict[str, int]:
+     """Hitung total findings per severity level dari semua analyzer."""
+     counts = {"high": 0, "medium": 0, "low": 0, "info": 0}
+@@ -341,15 +431,13 @@
+ ) -> tuple:
+     """Flatten actionable findings for the `plw check --json` envelope.
+ 
+-    The summary envelope used to carry only counts, so an agent had to
+-    open the analyzer cache file to read a single finding — and the
+-    human-readable path could never list one either, because it reads
+-    the same top-level `findings` key. This returns the actionable
+-    findings (critical/error/high/medium), each tagged with its
+-    analyzer, in a deterministic order (severity, analyzer, file/node,
++    Returns notable+strong observations (stage 3: attention from
++    declared rules, not legacy severity), each tagged with its
++    analyzer, in a deterministic order (attention, analyzer, file/node,
+     full JSON), bounded to `limit` with a truncation flag
+-    (`limit=None` means uncapped). Low/info findings stay in the
+-    analyzer cache.
++    (`limit=None` means uncapped). Inventory and attention-none
++    observations stay in the analyzer cache / inventory surface.
++    Orphans are notable, so they are explicit here, not cache archaeology.
+ 
+     Selection (G6): one finding per analyzer per round, in sorted
+     analyzer order, each analyzer's findings severity-sorted
+@@ -359,11 +447,11 @@
+     returned, so the envelope stays sorted; only its membership is
+     fair across analyzers.
+     """
+-    rank = {"critical": 0, "error": 0, "high": 1, "medium": 2}
++    rank = {"strong": 0, "notable": 1}
+ 
+     def _order(f):
+         return (
+-            rank.get(f.get("severity", "medium"), 2),
++            rank.get(_attention_level(f), 1),
+             f.get("analyzer", ""),
+             f.get("file", "") or f.get("node", ""),
+             json.dumps(f, sort_keys=True, ensure_ascii=False),
+@@ -373,8 +461,7 @@
+     for name, result in analyzer_output.get("results", {}).items():
+         items = []
+         for finding in result.get("findings", []):
+-            sev = finding.get("severity", "info")
+-            if sev not in rank:
++            if _attention_level(finding) not in rank:
+                 continue
+             item = dict(finding)
+             item.setdefault("analyzer", name)
+@@ -672,22 +759,6 @@
+     }
+ 
+ 
+-def _compute_topological_health_score(analyzer_output: Dict[str, Any], total_files: int) -> float:
+-    """Hitung health score (0.0 to 1.0] dari seluruh 13 analyzer."""
+-    if total_files <= 0:
+-        return 1.0
+-    weights = {"high": 3, "medium": 2, "low": 1, "info": 0}
+-    weighted_sum = 0
+-    results = analyzer_output.get("results", {})
+-    for res in results.values():
+-        for finding in res.get("findings", []):
+-            sev = finding.get("severity", "info")
+-            weighted_sum += weights.get(sev, 0)
+-
+-    pressure = weighted_sum / max(1, total_files)
+-    return round(1.0 / (1.0 + pressure), 3)
+-
+-
+ def _detect_cross_analyzer_correlations(
+     graph: Dict[str, Any],
+     analyzer_output: Dict[str, Any],
+@@ -724,7 +795,7 @@
+     orphan_res = results.get("topo.orphan", {}).get("findings", [])
+     orphan_files = {f.get("file") for f in orphan_res if f.get("file")}
+     if orphan_files:
+-        for analyzer_name in ("perf.async", "perf.cache", "perf.deopt", "perf.gc", "topo.risk"):
++        for analyzer_name in ("perf.async", "perf.cache", "perf.deopt", "perf.gc"):
+             for finding in results.get(analyzer_name, {}).get("findings", []):
+                 f_path = finding.get("file")
+                 if f_path and f_path in orphan_files and finding.get("severity") in ("high", "medium"):
+@@ -737,35 +808,47 @@
+                         "observation": f"Orphan file '{f_path}' has high/medium finding ({finding.get('type')}) from '{analyzer_name}'.",
+                     })
+ 
+-    # 3. Entrypoints with high risk or perf issues
+-    risk_res = results.get("topo.risk", {}).get("findings", [])
+-    for finding in risk_res:
+-        if finding.get("risk_level") == "high":
+-            f_path = finding.get("file")
++    # 3+4. Reach combinations, derived from graph facts (stage 3:
++    # topo.risk findings no longer exist to derive them from).
++    metadata = graph.get("node_metadata", {})
++    test_reachability = results.get("topo.test_reachability", {})
++    unreachable_from_tests = set(test_reachability.get("unreachable_sources", []))
++    for f_path in sorted(metadata.keys()):
++        meta = metadata[f_path]
++        if meta.get("is_test"):
++            continue
++        fan_in = meta.get("fan_in", 0)
++        is_entrypoint = bool(meta.get("is_entrypoint"))
++        if is_entrypoint and fan_in >= 3:
+             correlations.append({
+                 "type": "entrypoint_high_risk",
+                 "severity": "high",
+                 "file": f_path,
+-                "reasons": finding.get("reasons", []),
+-                "observation": f"High change risk detected on '{f_path}' affecting entrypoints.",
++                "fan_in": fan_in,
++                "fan_out": meta.get("fan_out", 0),
++                "is_entrypoint": True,
++                "reasons": ["is_entrypoint", "hub_fan_in>=3"],
++                "observation": (
++                    f"Entrypoint '{f_path}' is also a hub "
++                    f"(fan_in={fan_in}): combination signal, not a verdict."
++                ),
+             })
+-
+-    # 4. Change risk without a static test-import witness
+-    test_reachability = results.get("topo.test_reachability", {})
+-    unreachable_from_tests = set(test_reachability.get("unreachable_sources", []))
+-    for finding in risk_res:
+-        f_path = finding.get("file")
+-        risk_level = finding.get("risk_level")
+-        if f_path in unreachable_from_tests and risk_level in ("high", "medium"):
++        if (is_entrypoint or fan_in >= 3) and f_path in unreachable_from_tests:
+             correlations.append({
+                 "type": "change_risk_without_test_path",
+-                "severity": risk_level,
++                "severity": "high" if (is_entrypoint and fan_in >= 3) else "medium",
+                 "file": f_path,
+-                "risk_score": finding.get("risk_score", 0),
+-                "risk_reasons": finding.get("reasons", []),
++                "fan_in": fan_in,
++                "fan_out": meta.get("fan_out", 0),
++                "is_entrypoint": is_entrypoint,
++                "reasons": (
++                    (["is_entrypoint"] if is_entrypoint else [])
++                    + (["hub_fan_in>=3"] if fan_in >= 3 else [])
++                    + ["no_test_path"]
++                ),
+                 "test_model": "static_test_import_reachability",
+                 "observation": (
+-                    f"'{f_path}' has {risk_level} change risk but no static import "
++                    f"'{f_path}' has entrypoint/hub reach but no static import "
+                     "path from a supported test file. This is not runtime coverage evidence."
+                 ),
+             })
+@@ -780,7 +863,7 @@
+     analyzer_names: Optional[List[str]] = None,
+ ) -> Dict[str, Any]:
+     """
+-    Synthesis: SEMUA 13 analyzer + fingerprint + health + correlations.
++    Synthesis: SEMUA 13 analyzer + fingerprint + correlations.
+     Menggunakan analyzer_registry.
+     """
+     if not SHARED_GRAPH_AVAILABLE or not REGISTRY_AVAILABLE:
+@@ -822,9 +905,10 @@
+             "structural_archetype": manifold_data.get("structural_archetype", "unknown"),
+         }
+ 
+-    # Step 4: Compute health score & correlations
++    # Step 4: Correlations (health score deleted in stage 3: a single
++    # weighted verdict number is not a reference-machine surface;
++    # counts per type/attention replace it).
+     total_files = graph.get("summary", {}).get("total_files", 0)
+-    health_score = _compute_topological_health_score(analyzer_output, total_files)
+     correlations = _enrich_correlations(
+         _detect_cross_analyzer_correlations(graph, analyzer_output), graph
+     )
+@@ -839,10 +923,10 @@
+         "test_file_count": graph.get("summary", {}).get("test_file_count", 0),
+         "total_findings": sum(len(r.get("findings", [])) for r in results.values()),
+         "findings_by_severity": _count_findings_by_severity(analyzer_output),
++        **_observation_surface_summary(analyzer_output),
+         "correlation_count": len(correlations),
+         "analyzers_run": analyzer_output.get("analyzers_run", 0),
+         "analyzers_failed": analyzer_output.get("analyzers_failed", 0),
+-        "topological_health_score": health_score,
+         "analyzer_errors": analyzer_output.get("errors", {}),
+         **_analysis_status(
+             total_files,
+@@ -852,25 +936,23 @@
+ 
+     if output_mode == "summary":
+         return {
+-            "schema_version": "3.0.0-kernel",
++            "schema_version": "4.0.0-kernel",
+             "mode": "synthesize",
+             "scan_root": scan_root,
+             "graph_cache": graph.get("cache", {}),
+             "analyzer_cache": analyzer_output.get("cache", {}),
+             "fingerprint": fingerprint,
+-            "topological_health_score": health_score,
+             "correlations": correlations,
+             "unified_summary": unified_summary,
+         }
+     elif output_mode == "findings":
+         return {
+-            "schema_version": "3.0.0-kernel",
++            "schema_version": "4.0.0-kernel",
+             "mode": "synthesize",
+             "scan_root": scan_root,
+             "graph_cache": graph.get("cache", {}),
+             "analyzer_cache": analyzer_output.get("cache", {}),
+             "fingerprint": fingerprint,
+-            "topological_health_score": health_score,
+             "correlations": correlations,
+             "unified_summary": unified_summary,
+             "analyzers": analyzer_output,
+@@ -878,14 +960,13 @@
+     else:  # "full"
+         graph_output = {k: v for k, v in graph.items() if k != "file_map"}
+         return {
+-            "schema_version": "3.0.0-kernel",
++            "schema_version": "4.0.0-kernel",
+             "mode": "synthesize",
+             "scan_root": scan_root,
+             "graph_cache": graph.get("cache", {}),
+             "analyzer_cache": analyzer_output.get("cache", {}),
+             "shared_graph": graph_output,
+             "fingerprint": fingerprint,
+-            "topological_health_score": health_score,
+             "correlations": correlations,
+             "unified_summary": unified_summary,
+             "analyzers": analyzer_output,
+--- a/core/kernel/memory_ops.py
++++ b/core/kernel/memory_ops.py
+@@ -55,10 +55,7 @@
+     switch_base,
+     transport_from_archive,
+ )
+-from core.kernel.inspection import (
+-    _compute_topological_health_score,
+-    _detect_cross_analyzer_correlations,
+-)
++from core.kernel.inspection import _detect_cross_analyzer_correlations
+ 
+ def kernel_memory_store(
+     memory_type: str,
+@@ -778,7 +775,6 @@
+ 
+     # Step 2: Synthesize (untuk correlations & fingerprint)
+     total_files = graph.get("summary", {}).get("total_files", 0)
+-    health_score = _compute_topological_health_score(analyzer_output, total_files)
+     correlations = _detect_cross_analyzer_correlations(graph, analyzer_output)
+     fingerprint = {}
+     if ENCODER_AVAILABLE:
+@@ -857,7 +853,6 @@
+                 "total_findings": total_findings,
+                 "findings_by_severity": severity_counts,
+                 "correlation_count": len(correlations),
+-                "health_score": health_score,
+                 "archetype": fingerprint.get("structural_archetype", "unknown"),
+             },
+             "memory_store_result": store_result,
+@@ -876,7 +871,6 @@
+         "analyzers": analyzer_output,
+         "synthesis": {
+             "fingerprint": fingerprint,
+-            "topological_health_score": health_score,
+             "correlations": correlations,
+         },
+         "memory_store_result": store_result,
+--- a/core/observation_schema.py
++++ b/core/observation_schema.py
+@@ -1,22 +1,29 @@
+-"""Additive observation schema (stage 2: reference machine, not judge).
++"""Observation schema (stage 3: reference machine, not judge).
+ 
+-Every analyzer finding gains structured observation fields alongside the
+-legacy severity, which stays untouched until the semantic decisions of
+-later stages:
+-
+-- ``evidence``: witness keys copied from the finding itself.
+-- ``model``: per-analyzer measurement descriptor, only when the finding
+-  does not already carry one.
++Every analyzer item gains structured observation fields alongside the
++legacy severity, which stays untouched until stage 4 (policy):
++
++- ``observation_class``: ``inventory`` (map facts: entrypoints,
++  diamonds, hubs, reach rows, manifold invariants) or ``observation``.
++  Inventory items move to ``result["inventory"]`` and are not counted
++  as findings.
++- ``observation_id``: stable identity without severity
++  (analyzer + type + structured subject), for baseline delta.
++- ``evidence``: witness keys copied from the item itself.
++- ``model``: per-analyzer measurement descriptor, only when absent.
+ - ``confidence``: measurement basis and its known limit (unresolved
+   import count), not confidence in a verdict.
+-- ``attention``: transitional mechanical mapping from legacy severity
+-  (high -> strong, medium -> notable, low/info -> none) with the reason
+-  stated. Deriving attention from signal combinations or baseline delta
+-  is a later stage, after the owner's semantic decision.
++- ``attention``: derived from declared deterministic rules over signal
++  combinations (see ``_derive_attention``), never a mechanical rename
++  of legacy severity. Strong is reserved for combinations; delta-based
++  strong (new/grown SCC) needs a baseline a single run does not have,
++  so consumers derive it from ``observation_id`` across runs.
+ - ``policy``: null until a project-declared rule states a verdict.
+ """
+ 
+-from typing import Any, Dict
++import hashlib
++import json
++from typing import Any, Dict, Tuple
+ 
+ _WITNESS_KEYS = (
+     "file",
+@@ -50,10 +57,10 @@
+         "basis": "strongly connected components over resolved import edges",
+         "limits": "type-only edges are reported separately from runtime edges",
+     },
+-    "topo.risk": {
+-        "name": "dependency_reach_scoring",
+-        "basis": "fan_in and entrypoint adjacency over resolved import edges",
+-        "limits": "reach is measured, risk is not; legacy severity is a threshold artifact",
++    "topo.reach": {
++        "name": "dependency_reach_inventory",
++        "basis": "fan_in/fan_out and test-path reachability over resolved import edges, every file",
++        "limits": "reach is measured, risk is not; no per-file verdict is stated",
+     },
+     "topo.test_reachability": {
+         "name": "static_test_import_reachability",
+@@ -111,6 +118,9 @@
+     },
+ }
+ 
++# Legacy severity -> attention, kept only as a fallback for items that
++# arrive without enrichment (old caches, hand-built findings). Enriched
++# items always carry attention from _derive_attention below.
+ _ATTENTION_BY_LEGACY_SEVERITY = {
+     "critical": "strong",
+     "high": "strong",
+@@ -120,6 +130,109 @@
+     "info": "none",
+ }
+ 
++# Map inventory: measured facts about the shape of the codebase, not
++# observations that ask for attention. These leave `findings` so
++# total_findings stops being dominated by the map itself.
++_INVENTORY_TYPES = frozenset({
++    "entrypoint",
++    "multi_importer_hub",
++    "structural_isomorphism",
++    "mergeable_import",
++    "independent_cycles",
++    "disconnected_components",
++    "enclosed_voids",
++    "boundary_without_public_api",
++    "testless_component",
++    "dependency_reach",
++})
++
++
++def observation_class(finding: Dict[str, Any]) -> str:
++    """Inventory vs observation, from the measured kind alone."""
++    ftype = str(finding.get("type", ""))
++    if ftype in _INVENTORY_TYPES:
++        return "inventory"
++    if ftype == "diamond_dependency" and finding.get("severity") == "info":
++        # Reconvergent paths on a shared foundation: normal modularity.
++        # The mutable-convergence variant stays an observation.
++        return "inventory"
++    return "observation"
++
++
++def _derive_attention(
++    analyzer_name: str, finding: Dict[str, Any]
++) -> Tuple[str, list]:
++    """Attention from declared rules over signal combinations.
++
++    No single absolute threshold earns strong, and legacy severity is
++    never consulted: a rename of the old verdict would keep the judge.
++    """
++    if observation_class(finding) == "inventory":
++        return "none", ["inventory"]
++    ftype = str(finding.get("type", ""))
++    reasons_in = finding.get("reasons") or []
++    fan_in = finding.get("fan_in", 0)
++    is_entrypoint = bool(finding.get("is_entrypoint")) or (
++        "is_entrypoint" in reasons_in
++    )
++    if ftype == "circular_dependency":
++        if finding.get("is_type_only") or finding.get("cycle_nature") == "type_only":
++            return "none", ["type_only_cycle"]
++        if finding.get("witness_kind") == "component":
++            return "notable", ["cyclic_scc_enumeration_truncated"]
++        return "notable", ["directed_runtime_cycle_scc"]
++    if ftype == "circular_boundary":
++        return "notable", ["boundary_cycle_scc"]
++    if ftype == "direct_cross_boundary_import":
++        return "notable", ["bypasses_declared_barrel"]
++    if ftype == "high_influence_without_test_path":
++        if is_entrypoint and isinstance(fan_in, int) and fan_in >= 4:
++            return "strong", ["entrypoint", "hub_fan_in>=4", "no_test_path"]
++        return "notable", ["no_static_test_path"] + [
++            r for r in reasons_in if isinstance(r, str)
++        ]
++    if ftype == "isolated_test":
++        return "notable", ["test_without_production_path"]
++    if ftype == "no_test_files":
++        return "notable", ["no_tests_declared"]
++    if ftype == "unreferenced_file":
++        return "notable", ["fan_in_zero_not_entrypoint"]
++    if ftype == "diamond_dependency":
++        return "notable", ["mutable_convergence"]
++    if ftype == "entrypoint_high_risk":
++        return "strong", ["entrypoint", "hub_fan_in>=3"]
++    if ftype == "change_risk_without_test_path":
++        if is_entrypoint and isinstance(fan_in, int) and fan_in >= 3:
++            return "strong", ["entrypoint", "hub_fan_in>=3", "no_test_path"]
++        return "notable", ["reach_without_test_path"]
++    if analyzer_name.startswith("perf."):
++        return "notable", ["code_pattern_heuristic"]
++    return "notable", [f"observation:{ftype or 'unknown'}"]
++
++
++def observation_id(analyzer_name: str, finding: Dict[str, Any]) -> str:
++    """Stable identity without severity, for baseline delta.
++
++    Subject coordinates only (file/files/cycle/boundary/...), never
++    prose, so wording changes revise in place instead of churning.
++    """
++    subject: Dict[str, Any] = {}
++    for key in (
++        "file", "files", "source_files", "cycle", "source", "convergence",
++        "node", "boundary", "boundaries", "source_boundary",
++        "target_boundary", "target_file", "file_b", "component_id",
++    ):
++        value = finding.get(key)
++        if value not in (None, "", []):
++            subject[key] = sorted(value) if isinstance(value, list) else value
++    payload = {
++        "analyzer": analyzer_name,
++        "type": str(finding.get("type", "unknown")),
++        "subject": subject,
++    }
++    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
++    return "obs:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
++
+ 
+ def attention_level(finding: Dict[str, Any]) -> str:
+     """Attention level of a finding, preferring the enriched field."""
+@@ -140,22 +253,29 @@
+     result: Dict[str, Any],
+     shared_graph: Dict[str, Any],
+ ) -> Dict[str, Any]:
+-    """Add observation-schema fields to every finding, additively."""
++    """Enrich items and split inventory out of findings (stage 3).
++
++    Pre-existing ``result["inventory"]`` rows (e.g. reach rows handed
++    over already classified) go through the same enrichment, so every
++    inventory row carries observation_id/observation_class/attention
++    and consumers can delta on observation_id + reach uniformly.
++    """
+     if not isinstance(result, dict) or "error" in result:
+         return result
+     findings = result.get("findings")
+-    if not isinstance(findings, list) or not findings:
++    if not isinstance(findings, list):
++        findings = []
++    pre_inventory = result.get("inventory")
++    if not isinstance(pre_inventory, list):
++        pre_inventory = []
++    if not findings and not pre_inventory:
+         return result
+ 
+     unresolved = shared_graph.get("unresolved_imports")
+     unresolved_count = len(unresolved) if isinstance(unresolved, list) else 0
+     model = _ANALYZER_MODELS.get(analyzer_name)
+ 
+-    enriched = []
+-    for finding in findings:
+-        if not isinstance(finding, dict):
+-            enriched.append(finding)
+-            continue
++    def _enrich_item(finding: Dict[str, Any]) -> Dict[str, Any]:
+         item = dict(finding)
+         item["evidence"] = {
+             key: finding[key] for key in _WITNESS_KEYS if key in finding
+@@ -171,16 +291,36 @@
+         if basis == "static_import_graph":
+             confidence["unresolved_import_count"] = unresolved_count
+         item["confidence"] = confidence
+-        severity = str(finding.get("severity", "info"))
+-        item["attention"] = {
+-            "level": _ATTENTION_BY_LEGACY_SEVERITY.get(severity, "none"),
+-            "reasons": [f"legacy_severity:{severity}"],
+-        }
++        level, reasons = _derive_attention(analyzer_name, finding)
++        item["attention"] = {"level": level, "reasons": reasons}
++        item["observation_class"] = observation_class(finding)
++        item["observation_id"] = observation_id(analyzer_name, finding)
+         item["policy"] = None
+-        enriched.append(item)
++        return item
++
++    enriched = []
++    inventory = [
++        _enrich_item(item) if isinstance(item, dict) else item
++        for item in pre_inventory
++    ]
++    for finding in findings:
++        if not isinstance(finding, dict):
++            enriched.append(finding)
++            continue
++        item = _enrich_item(finding)
++        if item["observation_class"] == "inventory":
++            inventory.append(item)
++        else:
++            enriched.append(item)
+ 
+     updated = dict(result)
+     updated["findings"] = enriched
++    if inventory:
++        updated["inventory"] = inventory
++    summary = dict(result.get("summary") or {})
++    if summary:
++        summary["inventory_count"] = len(inventory)
++        updated["summary"] = summary
+     return updated
+ 
+ 
+--- a/core/project_calibration.py
++++ b/core/project_calibration.py
+@@ -33,6 +33,9 @@
+ ALLOWED_SUPPRESS_ANALYZERS: frozenset[str] = frozenset({
+     "topo.orphan",
+     "topo.test_reachability",
++    # topo.risk was removed in stage 3 (now topo.reach inventory);
++    # legacy suppression rules still validate so check can report
++    # them stale (matched_zero_findings) instead of rejecting config.
+     "topo.risk",
+     "perf.async",
+     "perf.deopt",
+@@ -729,10 +732,6 @@
+         summary["testless_component_count"] = sum(
+             1 for item in kept if item.get("type") == "testless_component"
+         )
+-    elif analyzer_name == "topo.risk":
+-        summary["high_risk"] = sum(1 for item in kept if item.get("risk_level") == "high")
+-        summary["medium_risk"] = sum(1 for item in kept if item.get("risk_level") == "medium")
+-        summary["low_risk"] = sum(1 for item in kept if item.get("risk_level") == "low")
+     summary["calibrated_suppressed_count"] = len(suppressed)
+     summary["calibrated_suppressed"] = suppressed
+     summary["calibration_suppression_stale_rules"] = stale_suppression_rules
+--- a/core/synthesizer.py
++++ b/core/synthesizer.py
+@@ -70,28 +70,20 @@
+             total_findings += 1
+ 
+     total_files = shared_graph["summary"]["total_files"]
+-    weighted_sum = (
+-        severity_counts["high"] * 3
+-        + severity_counts["medium"] * 2
+-        + severity_counts["low"] * 1
+-    )
+-    pressure = weighted_sum / max(1, total_files)
+-    health_score = round(1.0 / (1.0 + pressure), 3)
++    # Health score deleted in stage 3 (see inspection.kernel_synthesize).
+ 
+     summary_data = {
+         "total_files": total_files,
+         "total_findings": total_findings,
+         "findings_by_severity": severity_counts,
+-        "topological_health_score": health_score,
+     }
+ 
+     return {
+-        "schema_version": "3.0.0-kernel",
++        "schema_version": "4.0.0-kernel",
+         "scan_root": scan_root,
+         "total_files": total_files,
+         "total_findings": total_findings,
+         "findings_by_severity": severity_counts,
+-        "topological_health_score": health_score,
+         "unified_summary": summary_data,
+         "analyzers": analyzers_result,
+     }
+--- a/hott_kernel.py
++++ b/hott_kernel.py
+@@ -196,7 +196,6 @@
+     kernel_brief,
+     kernel_cycle_break,
+     kernel_establish,
+-    _compute_topological_health_score,
+     _detect_cross_analyzer_correlations,
+     kernel_synthesize,
+     kernel_steer,

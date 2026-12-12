@@ -431,9 +431,11 @@ class CliErgonomicsTests(ArchitectureBaselineCase):
                 },
             }
         )
-        bv = [f for f in sheaf_res["findings"] if f["type"] == "boundary_violation"]
+        bv = [f for f in sheaf_res["findings"] if f["type"] == "direct_cross_boundary_import"]
         cb = [f for f in sheaf_res["findings"] if f["type"] == "circular_boundary"]
         self.assertEqual(len(bv), 1)
+        # One-release alias of the renamed type.
+        self.assertEqual(bv[0].get("type_aliases"), ["boundary_violation"])
         self.assertEqual(bv[0]["file"], "/repo/other/prod.ts")
         self.assertEqual(cb, [])
 
@@ -673,7 +675,7 @@ class CliErgonomicsTests(ArchitectureBaselineCase):
         human_out = buf_human.getvalue()
         self.assertIn("Files: 42", human_out)
         self.assertIn("Observations: 2 total", human_out)
-        self.assertIn("Marked high in legacy severity: 2", human_out)
+        self.assertIn("Strong attention (combination rules): 2", human_out)
         self.assertIn("Circular dependency across 2 boundaries", human_out)
         self.assertIn("Import bypasses barrel of 'src/b'. (src/a/caller.ts)", human_out)
         self.assertNotIn("Files: ?", human_out)
@@ -692,7 +694,7 @@ class CliErgonomicsTests(ArchitectureBaselineCase):
             )
         empty_out = buf_empty.getvalue()
         self.assertIn("Observations: 0 total", empty_out)
-        self.assertIn("Marked high in legacy severity: 0", empty_out)
+        self.assertIn("Strong attention (combination rules): 0", empty_out)
         self.assertNotIn("PASS", empty_out)
         self.assertNotIn("ISSUES FOUND", empty_out)
 
