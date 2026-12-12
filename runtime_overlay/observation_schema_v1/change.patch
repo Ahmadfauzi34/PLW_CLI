@@ -1,0 +1,401 @@
+diff --git a/core/analyzer_registry.py b/core/analyzer_registry.py
+--- a/core/analyzer_registry.py
++++ b/core/analyzer_registry.py
+@@ -14,6 +14,7 @@
+ import sys
+ from typing import Any, Dict, List, Optional
+ from core.project_calibration import apply_finding_suppressions as _apply_finding_suppressions
++from core.observation_schema import enrich_findings as _enrich_findings
+ 
+ # Import topology analyzers
+ try:
+@@ -276,7 +277,11 @@
+         
+         try:
+             raw_res = fn(shared_graph)
+-            results[name] = _apply_finding_suppressions(name, raw_res, shared_graph)
++            results[name] = _enrich_findings(
++                name,
++                _apply_finding_suppressions(name, raw_res, shared_graph),
++                shared_graph,
++            )
+             succeeded.append(name)
+         except Exception as exc:
+             message = str(exc)
+diff --git a/core/context_optimizer.py b/core/context_optimizer.py
+--- a/core/context_optimizer.py
++++ b/core/context_optimizer.py
+@@ -20,6 +20,7 @@
+ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+ 
+ from language_semantics import normalize_path as _normalize_path
++from core.observation_schema import attention_level as _attention_level
+ 
+ try:
+     from core.shared_graph import graph_content_signature
+@@ -59,7 +60,7 @@
+     "source", "the", "this", "to", "untuk", "yang",
+     "ts", "js", "tsx", "jsx",
+ }
+-_SEVERITY_SIGNAL = {"high": 1.0, "medium": 2.0 / 3.0, "low": 1.0 / 3.0, "info": 0.0}
++_ATTENTION_SIGNAL = {"strong": 1.0, "notable": 2.0 / 3.0, "none": 0.0}
+ 
+ # Atomic identifier preservation patterns
+ _ATOMIC_EXT_RE = re.compile(
+@@ -222,7 +223,7 @@
+             item = {
+                 "analyzer": analyzer_name,
+                 "type": finding.get("type", "finding"),
+-                "severity": finding.get("severity", "info"),
++                "attention": _attention_level(finding),
+                 "reasons": [str(reason) for reason in reasons],
+                 "observation": str(finding.get("observation", ""))[:320],
+             }
+@@ -231,7 +232,7 @@
+     for path in evidence:
+         evidence[path].sort(
+             key=lambda item: (
+-                -_SEVERITY_SIGNAL.get(item["severity"], 0.0),
++                -_ATTENTION_SIGNAL.get(item["attention"], 0.0),
+                 item["analyzer"],
+                 item["type"],
+             )
+@@ -455,7 +456,7 @@
+     if symbols:
+         optional_lines.append(f"symbols={_compact_list(symbols, 5)}")
+     findings = [
+-        f"{item['analyzer']}:{item['type']}:{item['severity']}"
++        f"{item['analyzer']}:{item['type']}:{item['attention']}"
+         for item in profile.get("findings", [])
+     ]
+     if findings:
+@@ -794,7 +795,7 @@
+         centrality = degree / max_degree if max_degree else 0.0
+         findings = evidence_by_file.get(path, [])
+         evidence_signal = max(
+-            (_SEVERITY_SIGNAL.get(item.get("severity", "info"), 0.0) for item in findings),
++            (_ATTENTION_SIGNAL.get(item.get("attention", "none"), 0.0) for item in findings),
+             default=0.0,
+         )
+         base_score = (
+@@ -837,7 +838,7 @@
+         if centrality >= 0.5:
+             signals.append("structural_centrality")
+         if evidence_signal > 0:
+-            signals.append(f"finding_severity:{findings[0].get('severity', 'info')}")
++            signals.append(f"finding_attention:{findings[0].get('attention', 'none')}")
+         if not signals:
+             signals.append("structural_fallback")
+ 
+@@ -859,7 +860,7 @@
+                 "lexical": round(lexical["score"], 6),
+                 "proximity": round(proximity, 6),
+                 "degree_centrality": round(centrality, 6),
+-                "finding_severity": round(evidence_signal, 6),
++                "finding_attention": round(evidence_signal, 6),
+                 "explicit_target_bonus": 1.0 if mandatory else 0.0,
+             },
+             "topology": {
+@@ -1320,7 +1321,7 @@
+                 "L": "max(path overlap, 0.9*symbol overlap, 0.8*finding overlap)",
+                 "P": "1/(1+undirected graph distance from a semantic seed)",
+                 "C": "normalized total degree (fan_in + fan_out)",
+-                "F": "maximum mapped analyzer-finding severity",
++                "F": "maximum mapped analyzer-finding attention",
+             },
+             "claim_boundary": (
+                 "Ranking is deterministic context selection, not a proof that omitted files "
+diff --git a/core/kernel/inspection.py b/core/kernel/inspection.py
+--- a/core/kernel/inspection.py
++++ b/core/kernel/inspection.py
+@@ -5,6 +5,7 @@
+ import os
+ from typing import Any, Dict, List, Optional
+ 
++from core.observation_schema import enrich_correlations as _enrich_correlations
+ from core.kernel import runtime as _rt
+ from core.kernel.runtime import (
+     CODEBASE_SCHEMA_VERSION,
+@@ -795,7 +796,9 @@
+     # Step 4: Compute health score & correlations
+     total_files = graph.get("summary", {}).get("total_files", 0)
+     health_score = _compute_topological_health_score(analyzer_output, total_files)
+-    correlations = _detect_cross_analyzer_correlations(graph, analyzer_output)
++    correlations = _enrich_correlations(
++        _detect_cross_analyzer_correlations(graph, analyzer_output), graph
++    )
+ 
+     # Step 5: Unified summary
+     unified_summary = {
+diff --git a/bridge/xanalyze.py b/bridge/xanalyze.py
+--- a/bridge/xanalyze.py
++++ b/bridge/xanalyze.py
+@@ -9,6 +9,8 @@
+ import datetime
+ from typing import Any, Dict, Iterable, List, Optional
+ 
++from core.observation_schema import attention_level as _attention_level
++
+ SCHEMA_VERSION = "4.1.0-memory"
+ 
+ CONSOLIDATION_EPISODIC_THRESHOLD = 15
+@@ -81,7 +83,7 @@
+     return {
+         "source_analyzer": analyzer,
+         "finding_type": finding.get("type", "unknown"),
+-        "severity": finding.get("severity", "info"),
++        "attention": _attention_level(finding),
+         "file": finding.get("file", ""),
+         "related_files": sorted(str(item) for item in finding.get("files", [])),
+         "content": finding.get("observation", ""),
+@@ -94,18 +96,18 @@
+     analyzer_results: Dict[str, Any],
+     correlations: List[Dict[str, Any]],
+ ) -> List[Dict[str, Any]]:
+-    """Filter findings berdasarkan severity dan relevansi."""
++    """Filter findings berdasarkan attention dan relevansi."""
+     storeable: List[Dict[str, Any]] = []
+ 
+     for analyzer_name, result in analyzer_results.items():
+         for finding in result.get("findings", []):
+-            severity = finding.get("severity", "info")
++            attention = _attention_level(finding)
+ 
+-            if severity == "high":
++            if attention == "strong":
+                 storeable.append(_storeable_finding(
+                     analyzer_name, finding, "high_severity_finding"
+                 ))
+-            elif severity == "medium":
++            elif attention == "notable":
+                 ftype = finding.get("type", "")
+                 if ftype in ("circular_dependency", "entrypoint_high_risk", "change_risk"):
+                     storeable.append(_storeable_finding(
+@@ -180,7 +182,7 @@
+         tags = [
+             finding["category"],
+             finding["source_analyzer"],
+-            finding["severity"],
++            finding["attention"],
+         ]
+         if finding["file"]:
+             file_dir = os.path.dirname(finding["file"])
+@@ -198,7 +200,7 @@
+             "scan_scope": scan_scope,
+             "source_analyzer": finding["source_analyzer"],
+             "finding_type": finding["finding_type"],
+-            "severity": finding["severity"],
++            "attention": finding["attention"],
+             "file": finding["file"],
+             "related_files": finding.get("related_files", []),
+             "stable_subject": stable_subject,
+@@ -229,7 +231,7 @@
+             "memory_type": "episodic",
+             "content": content,
+             "source": f"hott_kernel xanalyze {scan_root}",
+-            "importance": 0.9 if finding["severity"] == "high" else 0.7,
++            "importance": 0.9 if finding["attention"] == "strong" else 0.7,
+             "tags": tags,
+             "context": context,
+         })
+diff --git a/core/observation_schema.py b/core/observation_schema.py
+--- /dev/null
++++ b/core/observation_schema.py
+@@ -0,0 +1,197 @@
++"""Additive observation schema (stage 2: reference machine, not judge).
++
++Every analyzer finding gains structured observation fields alongside the
++legacy severity, which stays untouched until the semantic decisions of
++later stages:
++
++- ``evidence``: witness keys copied from the finding itself.
++- ``model``: per-analyzer measurement descriptor, only when the finding
++  does not already carry one.
++- ``confidence``: measurement basis and its known limit (unresolved
++  import count), not confidence in a verdict.
++- ``attention``: transitional mechanical mapping from legacy severity
++  (high -> strong, medium -> notable, low/info -> none) with the reason
++  stated. Deriving attention from signal combinations or baseline delta
++  is a later stage, after the owner's semantic decision.
++- ``policy``: null until a project-declared rule states a verdict.
++"""
++
++from typing import Any, Dict
++
++_WITNESS_KEYS = (
++    "file",
++    "files",
++    "source_files",
++    "cycle",
++    "cycle_length",
++    "runtime_edge_count",
++    "type_only_edge_count",
++    "is_type_only",
++    "fan_in",
++    "fan_out",
++    "is_entrypoint",
++    "risk_score",
++    "reasons",
++)
++
++_ANALYZER_MODELS: Dict[str, Dict[str, str]] = {
++    "topo.orphan": {
++        "name": "static_import_graph_reachability",
++        "basis": "resolved import edges; entrypoints and calibrated roots are live",
++        "limits": "unresolved or dynamic references can hide real usage",
++    },
++    "topo.entrypoint": {
++        "name": "entrypoint_inventory",
++        "basis": "declared and detected entrypoint classification",
++        "limits": "inventory of the map, not a defect signal",
++    },
++    "topo.circular": {
++        "name": "directed_import_cycles",
++        "basis": "strongly connected components over resolved import edges",
++        "limits": "type-only edges are reported separately from runtime edges",
++    },
++    "topo.risk": {
++        "name": "dependency_reach_scoring",
++        "basis": "fan_in and entrypoint adjacency over resolved import edges",
++        "limits": "reach is measured, risk is not; legacy severity is a threshold artifact",
++    },
++    "topo.test_reachability": {
++        "name": "static_test_import_reachability",
++        "basis": "forward BFS from test files over resolved import edges",
++        "limits": "static import reachability, not runtime coverage",
++    },
++    "hott.isomorphism": {
++        "name": "structural_shape_similarity",
++        "basis": "graph shape comparison across modules",
++        "limits": "similar shape does not imply duplicated responsibility",
++    },
++    "hott.sheaf": {
++        "name": "boundary_import_structure",
++        "basis": "cross-boundary import edges at directory granularity",
++        "limits": "no boundary policy is declared unless the project states one",
++    },
++    "hott.homotopy": {
++        "name": "dependency_path_topology",
++        "basis": "reconvergent dependency paths (diamonds, hubs) in the import graph",
++        "limits": "reconvergent paths are normal modularity, not defects",
++    },
++    "hott.manifold": {
++        "name": "component_topology_invariants",
++        "basis": "connected components and cycle-space invariants of the import graph",
++        "limits": "invariants describe shape; they do not imply circular imports",
++    },
++    "perf.async": {
++        "name": "async_waterfall_pattern_heuristic",
++        "basis": "code-pattern scan for sequential await in loops",
++        "limits": "pattern heuristic, not runtime profiling; opt-in analyzer",
++        "confidence_basis": "code_pattern_heuristic",
++    },
++    "perf.deopt": {
++        "name": "v8_deopt_trigger_pattern_heuristic",
++        "basis": "code-pattern scan for eval/delete/polymorphic shapes",
++        "limits": "pattern heuristic, not runtime profiling; opt-in analyzer",
++        "confidence_basis": "code_pattern_heuristic",
++    },
++    "perf.gc": {
++        "name": "gc_pressure_pattern_heuristic",
++        "basis": "code-pattern scan for large allocations in loops",
++        "limits": "pattern heuristic, not runtime profiling; opt-in analyzer",
++        "confidence_basis": "code_pattern_heuristic",
++    },
++    "perf.cache": {
++        "name": "in_memory_cache_pattern_heuristic",
++        "basis": "code-pattern scan of cache TTL/eviction/collision handling",
++        "limits": "pattern heuristic, not runtime profiling; opt-in analyzer",
++        "confidence_basis": "code_pattern_heuristic",
++    },
++    "cross_analyzer": {
++        "name": "cross_analyzer_correlation",
++        "basis": "co-occurrence of findings from independent analyzers on one file",
++        "limits": "correlation of observations, not causal proof",
++    },
++}
++
++_ATTENTION_BY_LEGACY_SEVERITY = {
++    "critical": "strong",
++    "high": "strong",
++    "error": "strong",
++    "medium": "notable",
++    "low": "none",
++    "info": "none",
++}
++
++
++def attention_level(finding: Dict[str, Any]) -> str:
++    """Attention level of a finding, preferring the enriched field."""
++    attention = finding.get("attention")
++    if isinstance(attention, dict) and attention.get("level") in (
++        "strong",
++        "notable",
++        "none",
++    ):
++        return str(attention["level"])
++    return _ATTENTION_BY_LEGACY_SEVERITY.get(
++        str(finding.get("severity", "info")), "none"
++    )
++
++
++def enrich_findings(
++    analyzer_name: str,
++    result: Dict[str, Any],
++    shared_graph: Dict[str, Any],
++) -> Dict[str, Any]:
++    """Add observation-schema fields to every finding, additively."""
++    if not isinstance(result, dict) or "error" in result:
++        return result
++    findings = result.get("findings")
++    if not isinstance(findings, list) or not findings:
++        return result
++
++    unresolved = shared_graph.get("unresolved_imports")
++    unresolved_count = len(unresolved) if isinstance(unresolved, list) else 0
++    model = _ANALYZER_MODELS.get(analyzer_name)
++
++    enriched = []
++    for finding in findings:
++        if not isinstance(finding, dict):
++            enriched.append(finding)
++            continue
++        item = dict(finding)
++        item["evidence"] = {
++            key: finding[key] for key in _WITNESS_KEYS if key in finding
++        }
++        if "model" not in item and model is not None:
++            item["model"] = {
++                key: value
++                for key, value in model.items()
++                if key != "confidence_basis"
++            }
++        basis = (model or {}).get("confidence_basis", "static_import_graph")
++        confidence: Dict[str, Any] = {"basis": basis}
++        if basis == "static_import_graph":
++            confidence["unresolved_import_count"] = unresolved_count
++        item["confidence"] = confidence
++        severity = str(finding.get("severity", "info"))
++        item["attention"] = {
++            "level": _ATTENTION_BY_LEGACY_SEVERITY.get(severity, "none"),
++            "reasons": [f"legacy_severity:{severity}"],
++        }
++        item["policy"] = None
++        enriched.append(item)
++
++    updated = dict(result)
++    updated["findings"] = enriched
++    return updated
++
++
++def enrich_correlations(
++    correlations: Any,
++    shared_graph: Dict[str, Any],
++) -> Any:
++    """Add observation-schema fields to cross-analyzer correlations."""
++    if not isinstance(correlations, list) or not correlations:
++        return correlations
++    wrapped = enrich_findings(
++        "cross_analyzer", {"findings": correlations}, shared_graph
++    )
++    return wrapped.get("findings", correlations)
