@@ -1,67 +1,86 @@
-"""Stage 2 observation schema: additive fields + consumer migration."""
+"""Stage 3 observation surface: inventory split + declared attention."""
 
 import unittest
 
 from core.observation_schema import attention_level, enrich_findings
 
 
-def _result(findings):
-    return {"analyzer": "topo.risk", "findings": findings, "summary": {}}
+def _result(findings, analyzer="topo.reach"):
+    return {"analyzer": analyzer, "findings": findings, "summary": {}}
 
 
 class ObservationSchemaTests(unittest.TestCase):
-    def test_enrichment_is_additive_and_maps_attention_mechanically(self):
-        finding = {
-            "type": "change_risk",
-            "severity": "medium",
+    def test_inventory_leaves_findings_and_attention_is_declared(self):
+        reach = {
+            "type": "dependency_reach",
+            "severity": "info",
             "file": "src/a.py",
             "fan_in": 4,
-            "reasons": ["high_fan_in"],
-            "observation": "File 'src/a.py': change risk.",
+            "fan_out": 1,
+        }
+        orphan = {
+            "type": "unreferenced_file",
+            "severity": "low",
+            "file": "src/b.py",
+            "observation": "Potentially unreferenced.",
         }
         out = enrich_findings(
-            "topo.risk",
-            _result([finding]),
-            {"unresolved_imports": [{"importer": "src/b.py"}]},
+            "topo.reach",
+            _result([reach]),
+            {"unresolved_imports": [{"importer": "src/c.py"}]},
         )
-        enriched = out["findings"][0]
-        # Legacy fields untouched.
-        for key, value in finding.items():
-            self.assertEqual(enriched[key], value)
+        self.assertEqual(out["findings"], [])
+        row = out["inventory"][0]
+        self.assertEqual(row["observation_class"], "inventory")
+        self.assertEqual(row["attention"], {"level": "none", "reasons": ["inventory"]})
+        self.assertEqual(row["model"]["name"], "dependency_reach_inventory")
         self.assertEqual(
-            enriched["evidence"],
-            {"file": "src/a.py", "fan_in": 4, "reasons": ["high_fan_in"]},
-        )
-        self.assertEqual(enriched["model"]["name"], "dependency_reach_scoring")
-        self.assertEqual(
-            enriched["confidence"],
+            row["confidence"],
             {"basis": "static_import_graph", "unresolved_import_count": 1},
         )
+        self.assertTrue(row["observation_id"].startswith("obs:"))
+        self.assertIsNone(row["policy"])
+
+        out = enrich_findings("topo.orphan", _result([orphan], "topo.orphan"), {})
+        enriched = out["findings"][0]
+        for key, value in orphan.items():
+            self.assertEqual(enriched[key], value)
+        # Low legacy severity, notable attention: not a rename.
         self.assertEqual(
             enriched["attention"],
-            {"level": "notable", "reasons": ["legacy_severity:medium"]},
+            {"level": "notable", "reasons": ["fan_in_zero_not_entrypoint"]},
         )
-        self.assertIsNone(enriched["policy"])
 
-    def test_attention_mapping_covers_all_legacy_severities(self):
-        cases = {
-            "critical": "strong",
-            "high": "strong",
-            "error": "strong",
-            "medium": "notable",
-            "low": "none",
-            "info": "none",
-        }
-        for severity, level in cases.items():
-            out = enrich_findings(
-                "topo.circular",
-                _result([{"type": "circular_dependency", "severity": severity}]),
-                {},
+    def test_attention_comes_from_rules_not_severity(self):
+        cases = [
+            ({"type": "circular_dependency", "severity": "high",
+              "cycle_nature": "runtime"}, "notable"),
+            ({"type": "circular_dependency", "severity": "high",
+              "cycle_nature": "type_only", "is_type_only": True}, "none"),
+            ({"type": "high_influence_without_test_path", "severity": "medium",
+              "fan_in": 5, "reasons": ["is_entrypoint", "high_fan_in"]}, "strong"),
+            ({"type": "high_influence_without_test_path", "severity": "medium",
+              "fan_in": 2, "reasons": ["high_fan_in"]}, "notable"),
+            ({"type": "entrypoint", "severity": "info"}, "none"),
+            ({"type": "diamond_dependency", "severity": "info"}, "none"),
+            ({"type": "diamond_dependency", "severity": "medium"}, "notable"),
+        ]
+        for finding, level in cases:
+            out = enrich_findings("topo.circular", _result([finding]), {})
+            items = out["findings"] + out.get("inventory", [])
+            self.assertEqual(items[0]["attention"]["level"], level, finding)
+            self.assertNotIn(
+                "legacy_severity", " ".join(items[0]["attention"]["reasons"])
             )
-            self.assertEqual(out["findings"][0]["attention"]["level"], level)
-            self.assertEqual(attention_level(out["findings"][0]), level)
-            # Unenriched findings fall back to the same mapping.
-            self.assertEqual(attention_level({"severity": severity}), level)
+        self.assertEqual(attention_level({"severity": "high"}), "strong")
+        self.assertEqual(attention_level({"severity": "low"}), "none")
+
+    def test_observation_id_stable_without_severity(self):
+        base = {"type": "unreferenced_file", "file": "a.py", "severity": "low"}
+        other_sev = dict(base, severity="high")
+        a = enrich_findings("topo.orphan", _result([base]), {})["findings"][0]
+        b = enrich_findings("topo.orphan", _result([other_sev]), {})["findings"][0]
+        self.assertEqual(a["observation_id"], b["observation_id"])
 
     def test_existing_model_is_not_clobbered(self):
         finding = {
@@ -75,10 +94,10 @@ class ObservationSchemaTests(unittest.TestCase):
         )
 
     def test_error_and_empty_results_pass_through(self):
-        err = {"error": "boom", "analyzer": "topo.risk"}
-        self.assertIs(enrich_findings("topo.risk", err, {}), err)
+        err = {"error": "boom", "analyzer": "topo.reach"}
+        self.assertIs(enrich_findings("topo.reach", err, {}), err)
         empty = _result([])
-        self.assertIs(enrich_findings("topo.risk", empty, {}), empty)
+        self.assertIs(enrich_findings("topo.reach", empty, {}), empty)
 
     def test_perf_analyzers_have_model_and_honest_confidence_basis(self):
         out = enrich_findings(
@@ -94,54 +113,55 @@ class ObservationSchemaTests(unittest.TestCase):
         self.assertEqual(
             enriched["confidence"], {"basis": "code_pattern_heuristic"}
         )
+        self.assertEqual(enriched["attention"]["level"], "notable")
 
     def test_correlations_are_enriched(self):
         from core.observation_schema import enrich_correlations
 
         corr = [
             {
-                "type": "orphan_with_issues",
+                "type": "entrypoint_high_risk",
                 "severity": "high",
                 "file": "a.py",
-                "observation": "Orphan file 'a.py' has high/medium finding.",
+                "fan_in": 4,
+                "is_entrypoint": True,
+                "observation": "Entrypoint hub.",
             }
         ]
         out = enrich_correlations(corr, {"unresolved_imports": []})
         self.assertEqual(out[0]["attention"]["level"], "strong")
         self.assertEqual(out[0]["model"]["name"], "cross_analyzer_correlation")
-        self.assertEqual(out[0]["evidence"], {"file": "a.py"})
         self.assertIsNone(out[0]["policy"])
         self.assertEqual(enrich_correlations([], {}), [])
 
-    def test_xanalyze_filter_equivalence(self):
+    def test_xanalyze_storeable_stage3(self):
         from bridge.xanalyze import filter_findings_for_memory
 
         raw = {
             "topo.circular": _result(
-                [{"type": "circular_dependency", "severity": "high", "file": "a.py"}]
+                [{"type": "circular_dependency", "severity": "high",
+                  "cycle_nature": "runtime", "files": ["a.py", "b.py"]}],
+                "topo.circular",
             ),
-            "topo.risk": _result(
-                [
-                    {"type": "change_risk", "severity": "medium", "file": "b.py"},
-                    {"type": "change_risk", "severity": "low", "file": "c.py"},
-                    {"type": "other", "severity": "medium", "file": "d.py"},
-                ]
+            "topo.reach": _result(
+                [{"type": "dependency_reach", "severity": "info",
+                  "file": "b.py", "fan_in": 9}]
+            ),
+            "topo.test_reachability": _result(
+                [{"type": "high_influence_without_test_path",
+                  "severity": "medium", "file": "c.py", "fan_in": 2,
+                  "reasons": ["high_fan_in"]}],
+                "topo.test_reachability",
             ),
         }
         enriched = {
             name: enrich_findings(name, result, {})
             for name, result in raw.items()
         }
-        before = filter_findings_for_memory(raw, [])
-        after = filter_findings_for_memory(enriched, [])
-        key = lambda items: sorted(
-            (i["source_analyzer"], i["finding_type"], i["file"], i["category"])
-            for i in items
-        )
-        self.assertEqual(key(before), key(after))
-        self.assertEqual(
-            sorted(i["attention"] for i in after), ["notable", "strong"]
-        )
+        storeable = filter_findings_for_memory(enriched, [])
+        self.assertEqual(len(storeable), 1)
+        self.assertEqual(storeable[0]["category"], "high_severity_finding")
+        self.assertEqual(storeable[0]["attention"], "notable")
 
 
 if __name__ == "__main__":

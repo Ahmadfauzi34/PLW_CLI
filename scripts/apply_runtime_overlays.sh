@@ -153,7 +153,14 @@ grep -Fq "potential_cycles" codebase/topology_analyzers.py
 grep -Fq "matched_zero_findings" core/project_calibration.py
 python3 -m py_compile core/shared_graph.py core/analyzer_registry.py core/project_calibration.py core/kernel/inspection.py codebase/topology_analyzers.py
 
-echo "RUNTIME_OVERLAYS_APPLIED: 15 (plw_cli_modular_v1, engine_pin_v16, solid_architecture_v3, engine_state_v8, engine_pin_v17, calibration_py_topo_v1, kotlin_extension_attribution_v1, calibration_rust_kt_topo_v1, project_calibration_v1, project_calibration_v2, project_calibration_v3, calibration_signal_kt_rs_v1, neutral_presentation_v1, observation_schema_v1, kotlin_variant_twin_v1 on baked capsule v0.2.41)"
+apply_reviewable_overlay "observation_surface_v1"
+grep -Fq "observation_class" core/observation_schema.py
+grep -Fq "analyze_reach" codebase/topology_analyzers.py
+grep -Fq "direct_cross_boundary_import" codebase/hott_analyzers.py
+grep -Fq "observation_surface" core/kernel/inspection.py
+python3 -m py_compile core/observation_schema.py core/analyzer_registry.py core/adaptive_work.py core/project_calibration.py core/synthesizer.py core/kernel/inspection.py core/kernel/memory_ops.py core/cli/analysis_cmds.py codebase/topology_analyzers.py codebase/hott_analyzers.py codebase/__init__.py bridge/xanalyze.py hott_kernel.py
+
+echo "RUNTIME_OVERLAYS_APPLIED: 16 (plw_cli_modular_v1, engine_pin_v16, solid_architecture_v3, engine_state_v8, engine_pin_v17, calibration_py_topo_v1, kotlin_extension_attribution_v1, calibration_rust_kt_topo_v1, project_calibration_v1, project_calibration_v2, project_calibration_v3, calibration_signal_kt_rs_v1, neutral_presentation_v1, observation_schema_v1, kotlin_variant_twin_v1, observation_surface_v1 on baked capsule v0.2.41)"
 
 # Post-unpack invariant checks on the baked runtime baseline
 grep -Fq 'plw-portable-agent-v1' core/portable_agent.py
