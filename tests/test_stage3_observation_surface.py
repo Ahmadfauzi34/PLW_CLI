@@ -159,12 +159,12 @@ class CorrelationAndHealthTests(unittest.TestCase):
         by_type = {}
         for c in corr:
             by_type.setdefault(c["type"], []).append(c)
-        self.assertEqual(len(by_type["entrypoint_high_risk"]), 1)
+        self.assertEqual(len(by_type["entrypoint_hub"]), 1)
         self.assertEqual(
-            by_type["entrypoint_high_risk"][0]["attention"]["level"], "strong"
+            by_type["entrypoint_hub"][0]["attention"]["level"], "strong"
         )
         reach_corr = {
-            c["file"]: c for c in by_type["change_risk_without_test_path"]
+            c["file"]: c for c in by_type["reach_without_test_path"]
         }
         self.assertEqual(reach_corr["ep.py"]["attention"]["level"], "strong")
         self.assertEqual(reach_corr["hub.py"]["attention"]["level"], "notable")
@@ -182,7 +182,7 @@ class CorrelationAndHealthTests(unittest.TestCase):
         )
         self.assertNotIn("topological_health_score", out)
         self.assertNotIn("topological_health_score", out["unified_summary"])
-        self.assertEqual(out["schema_version"], "4.0.0-kernel")
+        self.assertEqual(out["schema_version"], "5.0.0-kernel")
 
 
 class StaleSuppressionTests(unittest.TestCase):

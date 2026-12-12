@@ -1,0 +1,1452 @@
+--- a/bridge/xanalyze.py
++++ b/bridge/xanalyze.py
+@@ -107,19 +107,20 @@
+             if attention == "strong" or (
+                 attention == "notable" and ftype == "circular_dependency"
+             ):
+-                # Category strings are memory dedup identity: circular
+-                # observations keep high_severity_finding even though
+-                # stage-3 attention calls an existing SCC notable.
++                # Category strings are memory dedup identity. Stage 4
++                # renames them consciously (severity is gone): old
++                # high_severity_finding memories do not dedup into
++                # these and go stale via namespace reconciliation.
+                 storeable.append(_storeable_finding(
+-                    analyzer_name, finding, "high_severity_finding"
++                    analyzer_name, finding, "strong_or_cycle_observation"
+                 ))
+             elif attention == "notable":
+                 if ftype in (
+-                    "entrypoint_high_risk",
+-                    "change_risk_without_test_path",
++                    "entrypoint_hub",
++                    "reach_without_test_path",
+                 ):
+                     storeable.append(_storeable_finding(
+-                        analyzer_name, finding, "critical_medium_finding"
++                        analyzer_name, finding, "combination_observation"
+                     ))
+ 
+     for corr in correlations:
+--- a/bridge/xsteer.py
++++ b/bridge/xsteer.py
+@@ -52,9 +52,11 @@
+         if c_output is None:
+             c_output = run_analyzers(cg, None)
+         c_total_files = cg.get("summary", {}).get("total_files", 0)
+-        c_weights = {"high": 3, "medium": 2, "low": 1, "info": 0}
++        from core.observation_schema import attention_level as _att
++
++        c_weights = {"strong": 3, "notable": 1, "none": 0}
+         c_wsum = sum(
+-            c_weights.get(f.get("severity", "info"), 0)
++            c_weights.get(_att(f), 0)
+             for r in c_output.get("results", {}).values()
+             for f in r.get("findings", [])
+         )
+--- a/codebase/hott_analyzers.py
++++ b/codebase/hott_analyzers.py
+@@ -232,7 +232,6 @@
+             if props_a == props_b and len(props_a) > 0:
+                 findings.append({
+                     "type": "structural_isomorphism",
+-                    "severity": "low",
+                     "file": file_a,
+                     "file_b": file_b,
+                     "space_a": {
+@@ -353,7 +352,6 @@
+                     findings.append({
+                         "type": "direct_cross_boundary_import",
+                         "type_aliases": ["boundary_violation"],
+-                        "severity": "high",
+                         "file": src_file,
+                         "source_boundary": src_boundary,
+                         "target_file": tgt_file,
+@@ -383,7 +381,6 @@
+         if not tgt_barrel:
+             findings.append({
+                 "type": "boundary_without_public_api",
+-                "severity": "low",
+                 "boundary": tgt_boundary,
+                 "observation": (
+                     f"Boundary '{tgt_boundary}' is imported cross-boundary "
+@@ -480,7 +477,6 @@
+         witness = _witness_cycle(component, boundary_graph)
+         findings.append({
+             "type": "circular_boundary",
+-            "severity": "high",
+             "cycle": witness,
+             "cycle_length": len(witness) - 1,
+             "boundaries": component,
+@@ -492,8 +488,7 @@
+             "invariant": "H1_coboundary_cycle",
+         })
+ 
+-    severity_order = {"high": 0, "medium": 1, "low": 2}
+-    findings.sort(key=lambda f: (severity_order.get(f["severity"], 3), f.get("type", "")))
++    findings.sort(key=lambda f: (f.get("type", ""), f.get("file", "")))
+ 
+     return {
+         "analyzer": "hott.sheaf",
+@@ -552,7 +547,6 @@
+             if len(lines) > 1:
+                 findings.append({
+                     "type": "mergeable_import",
+-                    "severity": "low",
+                     "file": file_path,
+                     "specifier": spec,
+                     "lines": lines,
+@@ -660,10 +654,10 @@
+         pairs = sorted(pairs)
+         intermediates = sorted({x for pair in pairs for x in pair})
+         first_b, first_c = pairs[0]
+-        severity = "medium" if _convergence_has_mutable_state(node_d) else "info"
++        mutable_convergence = _convergence_has_mutable_state(node_d)
+         findings.append({
+             "type": "diamond_dependency",
+-            "severity": severity,
++            "mutable_convergence": mutable_convergence,
+             "source": node_a,
+             "path_one": [node_a, first_b, node_d],
+             "path_two": [node_a, first_c, node_d],
+@@ -675,7 +669,7 @@
+                 f"via {', '.join(repr(x) for x in intermediates)}. "
+                 + (
+                     "Convergence exports mutable shared state: treat as implicit coupling."
+-                    if severity == "medium" else
++                    if mutable_convergence else
+                     "Shared foundation in a layered DAG: normal modularity, not a defect."
+                 )
+             ),
+@@ -688,7 +682,6 @@
+         if len(importers) >= HUB_THRESHOLD:
+             findings.append({
+                 "type": "multi_importer_hub",
+-                "severity": "low",
+                 "node": node,
+                 "importer_count": len(importers),
+                 "observation": (
+@@ -698,8 +691,7 @@
+                 "invariant": "H0_path_concentration",
+             })
+ 
+-    severity_order = {"high": 0, "medium": 1, "low": 2}
+-    findings.sort(key=lambda f: (severity_order.get(f["severity"], 3), f.get("type", "")))
++    findings.sort(key=lambda f: (f.get("type", ""), f.get("file", "")))
+ 
+     return {
+         "analyzer": "hott.homotopy",
+@@ -923,7 +915,6 @@
+     if beta_1 > 0:
+         findings.append({
+             "type": "independent_cycles",
+-            "severity": "low" if beta_1_runtime == 0 else "medium",
+             "count": beta_1,
+             "runtime_count": beta_1_runtime,
+             "type_level_count": beta_1_type_level,
+@@ -945,7 +936,6 @@
+     if beta_0 > 1:
+         findings.append({
+             "type": "disconnected_components",
+-            "severity": "low",
+             "count": beta_0,
+             "observation": f"{beta_0} disconnected components detected (knowledge fragmentation).",
+             "invariant": "beta_0",
+@@ -954,7 +944,6 @@
+     if beta_2 > 0:
+         findings.append({
+             "type": "enclosed_voids",
+-            "severity": "medium",
+             "count": beta_2,
+             "observation": f"{beta_2} enclosed void(s) detected (missing higher-order structure).",
+             "invariant": "beta_2",
+--- a/codebase/performance_analyzers.py
++++ b/codebase/performance_analyzers.py
+@@ -535,7 +535,6 @@
+             for group in groups:
+                 findings.append({
+                     "type": "sequential_await",
+-                    "severity": "medium",
+                     "file": file_path,
+                     "line_start": group[0]["line"],
+                     "line_end": group[-1]["line"],
+@@ -565,7 +564,6 @@
+             ):
+                 findings.append({
+                     "type": "await_in_loop",
+-                    "severity": "info",
+                     "file": file_path,
+                     "line": i + 1,
+                     "content": stripped,
+@@ -578,7 +576,6 @@
+             else:
+                 findings.append({
+                     "type": "await_in_loop",
+-                    "severity": "high",
+                     "file": file_path,
+                     "line": i + 1,
+                     "content": stripped,
+@@ -595,7 +592,6 @@
+                 if is_cli_context:
+                     findings.append({
+                         "type": "sync_io",
+-                        "severity": "info",
+                         "execution_context": "cli_or_tooling_script",
+                         "file": file_path,
+                         "line": i + 1,
+@@ -609,7 +605,6 @@
+                 else:
+                     findings.append({
+                         "type": "sync_io",
+-                        "severity": "high",
+                         "file": file_path,
+                         "line": i + 1,
+                         "sync_method": match.group(1),
+@@ -620,8 +615,7 @@
+                         ),
+                     })
+ 
+-    severity_order = {"high": 0, "medium": 1, "low": 2, "info": 3}
+-    findings.sort(key=lambda f: (severity_order.get(f["severity"], 4), f["file"], f.get("line", 0)))
++    findings.sort(key=lambda f: (f.get("type", ""), f["file"], f.get("line", 0)))
+ 
+     return {
+         "analyzer": "perf.async",
+@@ -693,7 +687,6 @@
+             if DELETE_REGEX.search(probe):
+                 findings.append({
+                     "type": "delete_operator",
+-                    "severity": "high",
+                     "file": file_path,
+                     "line": i + 1,
+                     "content": stripped,
+@@ -706,7 +699,6 @@
+             if EVAL_REGEX.search(probe):
+                 findings.append({
+                     "type": "eval_usage",
+-                    "severity": "high",
+                     "file": file_path,
+                     "line": i + 1,
+                     "content": stripped,
+@@ -719,7 +711,6 @@
+             if NEW_FUNC_REGEX.search(probe):
+                 findings.append({
+                     "type": "new_function",
+-                    "severity": "high",
+                     "file": file_path,
+                     "line": i + 1,
+                     "content": stripped,
+@@ -823,7 +814,6 @@
+                 if is_cli_context or is_retry_loop or is_stream_or_try_json:
+                     findings.append({
+                         "type": "json_in_loop",
+-                        "severity": "info",
+                         "execution_context": "cli_or_tooling_script",
+                         "file": file_path,
+                         "line": i + 1,
+@@ -833,7 +823,6 @@
+                 else:
+                     findings.append({
+                         "type": "json_in_loop",
+-                        "severity": "high",
+                         "file": file_path,
+                         "line": i + 1,
+                         "content": stripped,
+@@ -843,7 +832,6 @@
+             if allocation:
+                 findings.append({
+                     "type": "allocation_in_loop",
+-                    "severity": "medium",
+                     "file": file_path,
+                     "line": i + 1,
+                     "content": stripped,
+@@ -867,7 +855,6 @@
+             if var_name not in cleared_vars:
+                 findings.append({
+                     "type": "uncleared_timer",
+-                    "severity": "high",
+                     "file": file_path,
+                     "line": line_num,
+                     "variable": var_name,
+@@ -893,7 +880,6 @@
+                 if not has_cleanup:
+                     findings.append({
+                         "type": "unbounded_collection",
+-                        "severity": "medium",
+                         "file": file_path,
+                         "line": i + 1,
+                         "variable": var_name,
+@@ -927,7 +913,6 @@
+                 line_content = lines[line_num - 1].strip() if 0 <= line_num - 1 < len(lines) else ""
+                 findings.append({
+                     "type": "unclosed_event_listener",
+-                    "severity": "high",
+                     "file": file_path,
+                     "line": line_num,
+                     "content": line_content,
+@@ -938,8 +923,7 @@
+                 })
+                 break  # satu finding per file cukup
+ 
+-    severity_order = {"high": 0, "medium": 1, "low": 2, "info": 3}
+-    findings.sort(key=lambda f: (severity_order.get(f["severity"], 4), f["file"], f.get("line", 0)))
++    findings.sort(key=lambda f: (f.get("type", ""), f["file"], f.get("line", 0)))
+ 
+     return {
+         "analyzer": "perf.gc",
+@@ -1012,7 +996,6 @@
+             if nondet_match:
+                 findings.append({
+                     "type": "nondeterministic_cache_key",
+-                    "severity": "high",
+                     "file": file_path,
+                     "line": i + 1,
+                     "value_used": nondet_match.group(1),
+@@ -1029,7 +1012,6 @@
+                 if not has_delimiter:
+                     findings.append({
+                         "type": "key_collision_risk",
+-                        "severity": "medium",
+                         "file": file_path,
+                         "line": i + 1,
+                         "content": stripped,
+@@ -1062,7 +1044,6 @@
+                 if eviction_cache[key]:
+                     findings.append({
+                         "type": "missing_ttl",
+-                        "severity": "low",
+                         "eviction_guard": True,
+                         "file": file_path,
+                         "line": i + 1,
+@@ -1076,7 +1057,6 @@
+                 else:
+                     findings.append({
+                         "type": "missing_ttl",
+-                        "severity": "medium",
+                         "file": file_path,
+                         "line": i + 1,
+                         "variable": var_name,
+@@ -1088,7 +1068,6 @@
+                     })
+                     findings.append({
+                         "type": "unbounded_cache",
+-                        "severity": "medium",
+                         "file": file_path,
+                         "line": i + 1,
+                         "variable": var_name,
+@@ -1098,8 +1077,7 @@
+                         ),
+                     })
+ 
+-    severity_order = {"high": 0, "medium": 1, "low": 2, "info": 3}
+-    findings.sort(key=lambda f: (severity_order.get(f["severity"], 4), f["file"], f.get("line", 0)))
++    findings.sort(key=lambda f: (f.get("type", ""), f["file"], f.get("line", 0)))
+ 
+     return {
+         "analyzer": "perf.cache",
+--- a/codebase/topology_analyzers.py
++++ b/codebase/topology_analyzers.py
+@@ -136,7 +136,6 @@
+             type_only_count = 0
+             runtime_count = 0
+             cycle_nature = "unknown_enumeration_truncated"
+-        severity = "low" if is_type_only else "high"
+         if witness_kind == "component":
+             observation = (
+                 f"Circular dependency in one SCC ({len(component)} "
+@@ -159,7 +158,6 @@
+             )
+         findings.append({
+             "type": "circular_dependency",
+-            "severity": severity,
+             "cycle_nature": cycle_nature,
+             "is_type_only": is_type_only,
+             "type_only_edge_count": type_only_count,
+@@ -345,7 +343,6 @@
+         meta = metadata[fp]
+         rows.append({
+             "type": "dependency_reach",
+-            "severity": "info",
+             "file": fp,
+             "fan_in": meta.get("fan_in", 0),
+             "fan_out": meta.get("fan_out", 0),
+@@ -545,7 +542,6 @@
+             if not is_test_helper:
+                 findings.append({
+                     "type": "isolated_test",
+-                    "severity": "medium",
+                     "file": test_file,
+                     "observation": (
+                         f"Test '{test_file}' has no direct or transitive resolved "
+@@ -609,7 +605,6 @@
+                 reasons.append("high_fan_in")
+             findings.append({
+                 "type": "high_influence_without_test_path",
+-                "severity": "medium",
+                 "file": source_file,
+                 "fan_in": meta.get("fan_in", 0),
+                 "reasons": reasons,
+@@ -653,7 +648,6 @@
+             testless_components.append(component_data)
+             findings.append({
+                 "type": "testless_component",
+-                "severity": "low",
+                 **component_data,
+                 "observation": (
+                     f"Undirected source component with {len(component_sources)} file(s) "
+@@ -665,15 +659,12 @@
+     if not tests and production:
+         findings.append({
+             "type": "no_test_files",
+-            "severity": "high",
+             "source_count": len(production),
+             "observation": "No supported .spec/.test source files were found.",
+             "model": "static_test_import_reachability",
+         })
+ 
+-    severity_order = {"high": 0, "medium": 1, "low": 2, "info": 3}
+     findings.sort(key=lambda item: (
+-        severity_order.get(item.get("severity", "info"), 4),
+         item.get("type", ""),
+         item.get("file", item.get("component_id", "")),
+     ))
+--- a/core/adaptive_work.py
++++ b/core/adaptive_work.py
+@@ -112,7 +112,7 @@
+     "history": (),
+ }
+ 
+-_SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
++_ATTENTION_ORDER = {"strong": 0, "notable": 1, "none": 2}
+ 
+ 
+ def _normalized_text(value: str) -> str:
+@@ -316,7 +316,9 @@
+     eligible.sort(
+         key=lambda row: (
+             0 if row.get("target_match") else 1,
+-            _SEVERITY_ORDER.get(str(row.get("severity", "info")), 4),
++            _ATTENTION_ORDER.get(
++                str((row.get("attention") or {}).get("level", "none")), 3
++            ),
+             str(row.get("analyzer", "")),
+             str(row.get("file", "")),
+             str(row.get("type", "")),
+--- a/core/analyzer_registry.py
++++ b/core/analyzer_registry.py
+@@ -127,7 +127,6 @@
+                 continue
+             findings.append({
+                 "type": "unreferenced_file",
+-                "severity": "low",
+                 "file": fp,
+                 "node_type": meta.get("type", "Other"),
+                 "observation": (
+@@ -160,7 +159,6 @@
+         if meta.get("is_entrypoint"):
+             findings.append({
+                 "type": "entrypoint",
+-                "severity": "info",
+                 "file": fp,
+                 "entrypoint_kind": meta.get("entrypoint_kind", "none"),
+                 "confidence": meta.get("entrypoint_confidence", 0.0),
+--- a/core/cli/analysis_cmds.py
++++ b/core/cli/analysis_cmds.py
+@@ -20,10 +20,7 @@
+     attention = finding.get("attention")
+     if isinstance(attention, dict) and attention.get("level"):
+         return str(attention["level"])
+-    return {
+-        "critical": "strong", "high": "strong", "error": "strong",
+-        "medium": "notable",
+-    }.get(str(finding.get("severity", "info")), "none")
++    return "none"
+ 
+ 
+ def _format_context_output(result: Dict[str, Any], as_json: bool = False) -> None:
+@@ -266,6 +263,27 @@
+     if summary.get("calibration_present"):
+         obs_line += f" | Calibrated suppressed: {summary.get('calibrated_suppressed_count', 0)}"
+     print(obs_line)
++    policy = summary.get("policy") or {}
++    verdicts = policy.get("verdicts") or {}
++    if policy.get("rules_declared"):
++        # Split by surface: an inventory verdict is the project's
++        # declared choice and gates like a finding verdict, but it
++        # must not read as an observation verdict.
++        print(
++            f"# Policy: {policy['rules_declared']} rule(s) declared, "
++            f"{policy.get('matched', 0)} matched "
++            f"(findings {policy.get('matched_findings', 0)}, "
++            f"inventory {policy.get('matched_inventory', 0)}, "
++            f"correlations {policy.get('matched_correlations', 0)}; "
++            f"fail {verdicts.get('fail', 0)} "
++            f"[findings {policy.get('fail_findings', 0)}, "
++            f"inventory {policy.get('fail_inventory', 0)}, "
++            f"correlations {policy.get('fail_correlations', 0)}], "
++            f"warn {verdicts.get('warn', 0)}); "
++            f"{policy.get('stale_count', 0)} stale rule(s) matched zero items"
++        )
++    else:
++        print("# Policy: none declared; no verdict issued")
+     if failed:
+         print(f"# Analyzers failed: {failed}")
+     print("-" * 60)
+@@ -665,6 +683,86 @@
+     return 0 if "error" not in res else 1
+ 
+ 
++def _apply_baseline_delta(res: Dict[str, Any], baseline_path: str) -> None:
++    """Delta attention vs a previous check envelope (stage 4).
++
++    Observations whose stable observation_id was absent from the
++    baseline rise from notable to strong with reason
++    delta:new_vs_baseline. Reach change is summarized with the same
++    reach_delta the stage-3 fixtures use. Limits are stated in the
++    output: a baseline envelope may itself be findings-truncated.
++    """
++    try:
++        with open(baseline_path, "r", encoding="utf-8") as handle:
++            baseline = json.load(handle)
++    except Exception as exc:
++        res["delta"] = {"error": f"baseline unreadable: {exc}"}
++        return
++    baseline_ids = {
++        f.get("observation_id")
++        for f in (baseline.get("findings") or [])
++        if isinstance(f, dict) and f.get("observation_id")
++    }
++    new_ids = []
++    current_ids = set()
++    for finding in res.get("findings") or []:
++        if not isinstance(finding, dict):
++            continue
++        oid = finding.get("observation_id")
++        if oid:
++            current_ids.add(oid)
++        if oid and oid not in baseline_ids:
++            new_ids.append(oid)
++            attention = finding.get("attention")
++            if isinstance(attention, dict) and attention.get("level") == "notable":
++                attention["level"] = "strong"
++                attention.setdefault("reasons", []).append(
++                    "delta:new_vs_baseline"
++                )
++    delta: Dict[str, Any] = {
++        "baseline": baseline_path,
++        "new_observations": len(new_ids),
++        "resolved_observations": len(baseline_ids - current_ids),
++        "baseline_findings_truncated": bool(
++            baseline.get("findings_truncated")
++        ),
++    }
++    before_reach = baseline.get("reach") or []
++    after_reach = res.get("reach") or []
++    if before_reach and after_reach:
++        try:
++            from codebase.topology_analyzers import reach_delta
++
++            rd = reach_delta(before_reach, after_reach)
++            delta["reach"] = {
++                "changed_files": len(rd.get("changed") or []),
++                "new_files": rd.get("new_files") or [],
++                "removed_files": rd.get("removed_files") or [],
++                "new_isolated_entrypoints": (
++                    rd.get("new_isolated_entrypoints") or []
++                ),
++                "test_path_lost": rd.get("test_path_lost") or [],
++                "test_path_gained": rd.get("test_path_gained") or [],
++            }
++        except Exception as exc:
++            delta["reach"] = {"error": str(exc)}
++    res["delta"] = delta
++    # Attention counts changed; keep the summary honest.
++    summary = res.get("unified_summary")
++    if isinstance(summary, dict):
++        surface = summary.get("observation_surface")
++        if isinstance(surface, dict):
++            counts = {"strong": 0, "notable": 0, "none": 0}
++            for finding in res.get("findings") or []:
++                level = _attention_level_of(finding)
++                if level in counts:
++                    counts[level] += 1
++            # Envelope may be truncated vs total; only restate counts
++            # when the envelope holds every finding.
++            if not res.get("findings_truncated"):
++                surface["findings_by_attention"] = counts
++
++
+ def cmd_check(args: List[str]) -> int:
+     parser = _PlwArgumentParser(prog="plw check")
+     parser.add_argument("root", nargs="?", default=".")
+@@ -680,6 +778,17 @@
+     parser.add_argument("--limit", type=int, default=None)
+     parser.add_argument("--target", "--targets", "--file", "--files", action="append", default=[], dest="target_filters")
+     parser.add_argument("--all", action="store_true", dest="all_findings")
++    parser.add_argument(
++        "--fail-on-policy", action="store_true", dest="fail_on_policy",
++        help="Exit 2 when a project-declared policy rule verdict is fail "
++             "(or calibration is present but invalid). Without this flag "
++             "check never fails on observations.",
++    )
++    parser.add_argument(
++        "--baseline", default=None,
++        help="Previous `plw check --json` output file; observations new "
++             "vs baseline rise to strong attention (delta).",
++    )
+     parser.add_argument("--compact", action="store_true", dest="compact")
+     parser.add_argument("--json", action="store_true", dest="as_json")
+     opts = _parse_cli_args(parser, args)
+@@ -803,14 +912,33 @@
+         res["unfiltered_findings_count"] = len(orig_findings)
+         summary = res.get("unified_summary")
+         if isinstance(summary, dict):
+-            sev_counts: Dict[str, int] = {}
++            att_counts: Dict[str, int] = {}
+             for item in filtered_findings:
+-                sev = str(item.get("severity") or "info").lower()
+-                sev_counts[sev] = sev_counts.get(sev, 0) + 1
++                level = _attention_level_of(item)
++                att_counts[level] = att_counts.get(level, 0) + 1
+             summary["total_findings"] = total_matched
+-            summary["findings_by_severity"] = sev_counts
++            surface = summary.get("observation_surface")
++            if isinstance(surface, dict):
++                surface["findings_by_attention"] = att_counts
++    if opts.baseline and "error" not in res:
++        _apply_baseline_delta(res, opts.baseline)
+     _format_check_output(res, as_json=as_json)
+-    return 0 if "error" not in res else 1
++    if "error" in res:
++        return 1
++    if opts.fail_on_policy:
++        # Only declared policy verdicts gate here (findings, inventory,
++        # and correlations alike -- the split is in summary.policy).
++        # Baseline-delta strong attention is not a verdict and never
++        # affects this exit code.
++        summary = res.get("unified_summary") or {}
++        verdicts = (summary.get("policy") or {}).get("verdicts") or {}
++        calibration_invalid = bool(
++            summary.get("calibration_present")
++            and not summary.get("calibration_valid", True)
++        )
++        if verdicts.get("fail", 0) > 0 or calibration_invalid:
++            return 2
++    return 0
+ 
+ 
+ def cmd_steer(args: List[str]) -> int:
+--- a/core/cli/help_text.py
++++ b/core/cli/help_text.py
+@@ -66,8 +66,8 @@
+       -> Imputes expected imports, callers, and conventions for new/isolated files
+ 
+ 2. Analysis, quality & context
+-  plw check [root] [--analyzers a,b] [--limit N] [--all] [--compact] [--json]
+-      -> Quick structural & boundary check (topo.* + hott.* by default; pass --include-perf or --analyzers perf.* to opt into coding-pattern heuristics); --json includes high+medium findings
++  plw check [root] [--analyzers a,b] [--limit N] [--all] [--compact] [--json] [--fail-on-policy] [--baseline check.json]
++      -> Structural observation map (topo.* + hott.* by default; --include-perf opts into coding-pattern heuristics); no built-in severity or verdict — verdicts only from project policy_rules in .plw/calibration.json; --fail-on-policy exits 2 on a fail verdict; --baseline raises new observations to strong attention
+   plw calibrate <status|init|add|remove|prune|suggest> [root] [--kind K] [--pattern PAT] [--reason TEXT] [--dry-run] [--json] [--fail-on-stale]
+       -> Project-scoped recursive minor calibration (.plw/calibration.json: entrypoints, test helpers, aliases, ignore_dirs, bounded suppressions); --fail-on-stale (status only) exits 2 when any rule matches zero source files
+   plw steer [root] [--json]
+--- a/core/kernel/inspection.py
++++ b/core/kernel/inspection.py
+@@ -195,7 +195,7 @@
+     if output_mode == "graph":
+         graph_output = {k: v for k, v in shared_graph.items() if k != "file_map"}
+         return {
+-            "schema_version": "4.0.0-kernel",
++            "schema_version": "5.0.0-kernel",
+             "mode": "graph",
+             "scan_root": scan_root,
+             "graph_cache": shared_graph.get("cache", {}),
+@@ -223,8 +223,7 @@
+             len(r.get("findings", []))
+             for r in analyzer_output.get("results", {}).values()
+         ),
+-        "findings_by_severity": _count_findings_by_severity(analyzer_output),
+-        **_observation_surface_summary(analyzer_output),
++        **_observation_surface_summary(analyzer_output, shared_graph),
+         "analyzers_run": analyzer_output.get("analyzers_run", 0),
+         "analyzers_failed": analyzer_output.get("analyzers_failed", 0),
+         "analyzer_errors": analyzer_output.get("errors", {}),
+@@ -285,13 +284,18 @@
+         unified_summary["calibration_valid"] = bool(cal_graph.get("valid"))
+         unified_summary["calibration_digest"] = cal_graph.get("digest")
+         unified_summary["calibrated_suppressed_count"] = cal_sup_total
++        policy_stale_rules = (
++            (unified_summary.get("policy") or {}).get("stale_rules") or []
++        )
+         unified_summary["calibration_stale_count"] = (
+             int(cal_graph.get("stale_count", 0) or 0)
+             + len(cal_suppression_stale_rules)
++            + len(policy_stale_rules)
+         )
+         unified_summary["calibration_suppression_stale_rules"] = (
+             cal_suppression_stale_rules
+         )
++        unified_summary["calibration_policy_stale_rules"] = policy_stale_rules
+ 
+     if findings_limit is _CHECK_LIMIT_AUTO:
+         effective_limit: Optional[int] = (
+@@ -318,9 +322,9 @@
+         analyzer_cache = raw_analyzer_cache
+ 
+     base: Dict[str, Any] = {
+-        # Stage 3 schema bump: total_findings excludes inventory and
+-        # per-file reach; counts are not comparable with 3.0.0-kernel.
+-        "schema_version": "4.0.0-kernel",
++        # Stage 4 schema bump: no built-in severity anywhere on the
++        # observation surface; verdicts only from declared policy.
++        "schema_version": "5.0.0-kernel",
+         "mode": "analyze",
+         "output_mode": output_mode,
+         "scan_root": scan_root,
+@@ -383,9 +387,10 @@
+ 
+ def _observation_surface_summary(
+     analyzer_output: Dict[str, Any],
++    graph: Any = None,
+ ) -> Dict[str, Any]:
+-    """Stage-3 counts: findings exclude inventory; attention is the
+-    declared-rule signal, severity stays legacy until stage 4."""
++    """Stage-4 counts: findings exclude inventory; attention from
++    declared combination rules; verdicts only from declared policy."""
+     by_attention = {"strong": 0, "notable": 0, "none": 0}
+     by_type: Dict[str, int] = {}
+     inventory_count = 0
+@@ -403,25 +408,128 @@
+         "observation_surface": {
+             "total_findings_meaning": (
+                 "observations only; inventory kinds and per-file reach "
+-                "excluded (schema 4.0.0-kernel, not comparable with "
+-                "3.0.0-kernel totals)"
++                "excluded; no built-in severity (schema 5.0.0-kernel, "
++                "not comparable with earlier totals)"
+             ),
+             "inventory_count": inventory_count,
+             "findings_by_attention": by_attention,
+             "findings_by_type": dict(sorted(by_type.items())),
+         },
++        "policy": _policy_summary(analyzer_output, graph),
+     }
+ 
+ 
+-def _count_findings_by_severity(analyzer_output: Dict[str, Any]) -> Dict[str, int]:
+-    """Hitung total findings per severity level dari semua analyzer."""
+-    counts = {"high": 0, "medium": 0, "low": 0, "info": 0}
+-    for result in analyzer_output.get("results", {}).values():
+-        for finding in result.get("findings", []):
+-            sev = finding.get("severity", "info")
+-            if sev in counts:
+-                counts[sev] += 1
+-    return counts
++def _policy_summary(
++    analyzer_output: Dict[str, Any], graph: Any = None
++) -> Dict[str, Any]:
++    """Declared-policy verdict counts (stage 4).
++
++    Always present, even with zero rules declared, so the absence of
++    a project policy never reads as a pass: observations are counted
++    by type/attention regardless, and this block states plainly that
++    no verdict rule exists.
++
++    Verdicts are split by surface (findings / inventory /
++    correlations): a rule matching inventory rows raises those rows
++    to strong attention and its fail verdicts gate --fail-on-policy
++    exactly like finding verdicts -- the project declared it -- but
++    the split keeps that visible instead of blending map rows into
++    the observation count.
++
++    A declared rule matching zero items this run is stale
++    (matched_zero_items), judged by matching, not by winning the
++    first-match assignment, so overlapping rules are not stale. A
++    rule naming a known analyzer that did not run (e.g. opt-in
++    perf.* in a structural check) is not judged; a rule naming an
++    analyzer that does not exist (typo) matches nothing by
++    construction and is stale.
++    """
++    items = []  # (analyzer, surface, item)
++    for analyzer_name, result in analyzer_output.get("results", {}).items():
++        if not isinstance(result, dict):
++            continue
++        for item in result.get("findings") or []:
++            if isinstance(item, dict):
++                items.append((str(analyzer_name), "findings", item))
++        for item in result.get("inventory") or []:
++            if isinstance(item, dict):
++                items.append((str(analyzer_name), "inventory", item))
++    if isinstance(graph, dict):
++        correlations = _enrich_correlations(
++            _detect_cross_analyzer_correlations(graph, analyzer_output), graph
++        )
++        for item in correlations or []:
++            if isinstance(item, dict):
++                items.append(("cross_analyzer", "correlations", item))
++
++    matched = {"findings": 0, "inventory": 0, "correlations": 0}
++    verdicts = {"fail": 0, "warn": 0}
++    split = {
++        surface: {"fail": 0, "warn": 0}
++        for surface in ("findings", "inventory", "correlations")
++    }
++    for _analyzer, surface, item in items:
++        policy = item.get("policy")
++        if isinstance(policy, dict):
++            matched[surface] += 1
++            if policy.get("verdict") in verdicts:
++                verdicts[policy["verdict"]] += 1
++                split[surface][policy["verdict"]] += 1
++
++    rules = []
++    calibration = graph.get("calibration") if isinstance(graph, dict) else None
++    if isinstance(calibration, dict) and calibration.get("valid"):
++        rules = [
++            rule for rule in (calibration.get("policy_rules") or [])
++            if isinstance(rule, dict)
++        ]
++
++    stale_rules = []
++    if rules:
++        from core.project_calibration import policy_rule_matches
++
++        scan_root = str(graph.get("scan_root") or ".") if isinstance(graph, dict) else "."
++        ran = set(analyzer_output.get("results", {}).keys()) | {"cross_analyzer"}
++        try:
++            from core.analyzer_registry import get_available_analyzers
++
++            known = set(get_available_analyzers()) | {"cross_analyzer"}
++        except Exception:
++            known = set(ran)
++        for rule in rules:
++            selector = str(rule.get("analyzer") or "")
++            if selector and selector in known and selector not in ran:
++                continue  # known analyzer did not run: not judged
++            if any(
++                policy_rule_matches(rule, analyzer, item, scan_root)
++                for analyzer, _surface, item in items
++            ):
++                continue
++            stale_rules.append({
++                "section": "policy_rules",
++                "rule_id": rule.get("id"),
++                "analyzer": rule.get("analyzer") or None,
++                "type": rule.get("type") or None,
++                "file_pattern": rule.get("file_pattern") or None,
++                "reason": "matched_zero_items",
++            })
++
++    return {
++        "rules_declared": len(rules),
++        "matched": sum(matched.values()),
++        "matched_findings": matched["findings"],
++        "matched_inventory": matched["inventory"],
++        "matched_correlations": matched["correlations"],
++        "verdicts": verdicts,
++        "fail_findings": split["findings"]["fail"],
++        "fail_inventory": split["inventory"]["fail"],
++        "fail_correlations": split["correlations"]["fail"],
++        "warn_findings": split["findings"]["warn"],
++        "warn_inventory": split["inventory"]["warn"],
++        "warn_correlations": split["correlations"]["warn"],
++        "stale_count": len(stale_rules),
++        "stale_rules": stale_rules,
++    }
+ 
+ 
+ def _top_check_findings(
+@@ -440,7 +548,7 @@
+     Orphans are notable, so they are explicit here, not cache archaeology.
+ 
+     Selection (G6): one finding per analyzer per round, in sorted
+-    analyzer order, each analyzer's findings severity-sorted
++    analyzer order, each analyzer's findings in declared order
+     internally — so no single analyzer can fill the envelope alone
+     (the old global sort let `perf.async` take all 100 slots). The
+     selected set is re-sorted by the documented order before it is
+@@ -778,7 +886,6 @@
+                 space_b = finding.get("space_b", {})
+                 correlations.append({
+                     "type": "boundary_isomorphism",
+-                    "severity": "low",
+                     "file": file_a,
+                     "file_b": file_b,
+                     "type_name_a": space_a.get("name", "unknown"),
+@@ -798,14 +905,13 @@
+         for analyzer_name in ("perf.async", "perf.cache", "perf.deopt", "perf.gc"):
+             for finding in results.get(analyzer_name, {}).get("findings", []):
+                 f_path = finding.get("file")
+-                if f_path and f_path in orphan_files and finding.get("severity") in ("high", "medium"):
++                if f_path and f_path in orphan_files and _attention_level(finding) in ("strong", "notable"):
+                     correlations.append({
+                         "type": "orphan_with_issues",
+-                        "severity": finding.get("severity", "medium"),
+                         "file": f_path,
+                         "analyzer": analyzer_name,
+                         "issue_type": finding.get("type"),
+-                        "observation": f"Orphan file '{f_path}' has high/medium finding ({finding.get('type')}) from '{analyzer_name}'.",
++                        "observation": f"Orphan file '{f_path}' also has a {finding.get('type')} observation from '{analyzer_name}'.",
+                     })
+ 
+     # 3+4. Reach combinations, derived from graph facts (stage 3:
+@@ -821,8 +927,8 @@
+         is_entrypoint = bool(meta.get("is_entrypoint"))
+         if is_entrypoint and fan_in >= 3:
+             correlations.append({
+-                "type": "entrypoint_high_risk",
+-                "severity": "high",
++                "type": "entrypoint_hub",
++                "type_aliases": ["entrypoint_high_risk"],
+                 "file": f_path,
+                 "fan_in": fan_in,
+                 "fan_out": meta.get("fan_out", 0),
+@@ -835,8 +941,8 @@
+             })
+         if (is_entrypoint or fan_in >= 3) and f_path in unreachable_from_tests:
+             correlations.append({
+-                "type": "change_risk_without_test_path",
+-                "severity": "high" if (is_entrypoint and fan_in >= 3) else "medium",
++                "type": "reach_without_test_path",
++                "type_aliases": ["change_risk_without_test_path"],
+                 "file": f_path,
+                 "fan_in": fan_in,
+                 "fan_out": meta.get("fan_out", 0),
+@@ -853,7 +959,7 @@
+                 ),
+             })
+ 
+-    correlations.sort(key=lambda c: (c.get("severity", ""), c.get("type", ""), c.get("file", "")))
++    correlations.sort(key=lambda c: (c.get("type", ""), c.get("file", "")))
+     return correlations
+ 
+ 
+@@ -922,8 +1028,7 @@
+         "entrypoint_count": graph.get("summary", {}).get("entrypoint_count", 0),
+         "test_file_count": graph.get("summary", {}).get("test_file_count", 0),
+         "total_findings": sum(len(r.get("findings", [])) for r in results.values()),
+-        "findings_by_severity": _count_findings_by_severity(analyzer_output),
+-        **_observation_surface_summary(analyzer_output),
++        **_observation_surface_summary(analyzer_output, graph),
+         "correlation_count": len(correlations),
+         "analyzers_run": analyzer_output.get("analyzers_run", 0),
+         "analyzers_failed": analyzer_output.get("analyzers_failed", 0),
+@@ -936,7 +1041,7 @@
+ 
+     if output_mode == "summary":
+         return {
+-            "schema_version": "4.0.0-kernel",
++            "schema_version": "5.0.0-kernel",
+             "mode": "synthesize",
+             "scan_root": scan_root,
+             "graph_cache": graph.get("cache", {}),
+@@ -947,7 +1052,7 @@
+         }
+     elif output_mode == "findings":
+         return {
+-            "schema_version": "4.0.0-kernel",
++            "schema_version": "5.0.0-kernel",
+             "mode": "synthesize",
+             "scan_root": scan_root,
+             "graph_cache": graph.get("cache", {}),
+@@ -960,7 +1065,7 @@
+     else:  # "full"
+         graph_output = {k: v for k, v in graph.items() if k != "file_map"}
+         return {
+-            "schema_version": "4.0.0-kernel",
++            "schema_version": "5.0.0-kernel",
+             "mode": "synthesize",
+             "scan_root": scan_root,
+             "graph_cache": graph.get("cache", {}),
+--- a/core/kernel/memory_ops.py
++++ b/core/kernel/memory_ops.py
+@@ -5,6 +5,7 @@
+ from typing import Any, Dict, List, Optional
+ 
+ from core.kernel import runtime as _rt
++from core.observation_schema import attention_level as _attention_level
+ from core.kernel.runtime import (
+     CROSS_DOMAIN_AVAILABLE,
+     ENCODER_AVAILABLE,
+@@ -835,12 +836,12 @@
+     total_findings = sum(
+         len(r.get("findings", [])) for r in analyzer_results.values()
+     )
+-    severity_counts = {"high": 0, "medium": 0, "low": 0, "info": 0}
++    attention_counts = {"strong": 0, "notable": 0, "none": 0}
+     for r in analyzer_results.values():
+         for f in r.get("findings", []):
+-            sev = f.get("severity", "info")
+-            if sev in severity_counts:
+-                severity_counts[sev] += 1
++            level = _attention_level(f)
++            if level in attention_counts:
++                attention_counts[level] += 1
+ 
+     if output_mode == "summary":
+         return {
+@@ -851,7 +852,7 @@
+             "analyzer_cache": analyzer_output.get("cache", {}),
+             "analysis_summary": {
+                 "total_findings": total_findings,
+-                "findings_by_severity": severity_counts,
++                "findings_by_attention": attention_counts,
+                 "correlation_count": len(correlations),
+                 "archetype": fingerprint.get("structural_archetype", "unknown"),
+             },
+--- a/core/kernel/work_policy.py
++++ b/core/kernel/work_policy.py
+@@ -42,7 +42,7 @@
+     select_work_findings,
+ )
+ from core.kernel.inspection import (
+-    _count_findings_by_severity,
++    _observation_surface_summary,
+ )
+ from core.kernel.context_pack import (
+     kernel_context,
+@@ -846,7 +846,7 @@
+         "entrypoint_count": (graph.get("summary") or {}).get("entrypoint_count", 0),
+         "test_file_count": (graph.get("summary") or {}).get("test_file_count", 0),
+         "total_findings": total_findings,
+-        "findings_by_severity": _count_findings_by_severity(analyzer_output),
++        **_observation_surface_summary(analyzer_output, graph),
+         "analyzers_run": analyzer_output.get("analyzers_run", []),
+         "analyzers_failed": analyzer_output.get("analyzers_failed", 0),
+         "analyzer_errors": analyzer_output.get("errors", {}),
+--- a/core/observation_schema.py
++++ b/core/observation_schema.py
+@@ -1,7 +1,8 @@
+-"""Observation schema (stage 3: reference machine, not judge).
++"""Observation schema (stage 4: reference machine, not judge).
+ 
+-Every analyzer item gains structured observation fields alongside the
+-legacy severity, which stays untouched until stage 4 (policy):
++Legacy analyzer severity is removed from the observation surface:
++no item carries a built-in verdict. A verdict exists only where a
++project-declared policy rule states one (see ``policy`` below).
+ 
+ - ``observation_class``: ``inventory`` (map facts: entrypoints,
+   diamonds, hubs, reach rows, manifold invariants) or ``observation``.
+@@ -14,11 +15,13 @@
+ - ``confidence``: measurement basis and its known limit (unresolved
+   import count), not confidence in a verdict.
+ - ``attention``: derived from declared deterministic rules over signal
+-  combinations (see ``_derive_attention``), never a mechanical rename
+-  of legacy severity. Strong is reserved for combinations; delta-based
+-  strong (new/grown SCC) needs a baseline a single run does not have,
+-  so consumers derive it from ``observation_id`` across runs.
+-- ``policy``: null until a project-declared rule states a verdict.
++  combinations (see ``_derive_attention``). Strong is reserved for
++  combinations, a violated project policy, or a delta against a
++  baseline (``plw check --baseline``); an unclassified observation
++  type earns no attention claim at all.
++- ``policy``: ``{rule_id, verdict, reason}`` when a project-declared
++  policy rule (``.plw/calibration.json`` ``policy_rules``) matches,
++  else null. Severity/verdict lives here only.
+ """
+ 
+ import hashlib
+@@ -118,18 +121,6 @@
+     },
+ }
+ 
+-# Legacy severity -> attention, kept only as a fallback for items that
+-# arrive without enrichment (old caches, hand-built findings). Enriched
+-# items always carry attention from _derive_attention below.
+-_ATTENTION_BY_LEGACY_SEVERITY = {
+-    "critical": "strong",
+-    "high": "strong",
+-    "error": "strong",
+-    "medium": "notable",
+-    "low": "none",
+-    "info": "none",
+-}
+-
+ # Map inventory: measured facts about the shape of the codebase, not
+ # observations that ask for attention. These leave `findings` so
+ # total_findings stops being dominated by the map itself.
+@@ -142,7 +133,6 @@
+     "disconnected_components",
+     "enclosed_voids",
+     "boundary_without_public_api",
+-    "testless_component",
+     "dependency_reach",
+ })
+ 
+@@ -152,10 +142,21 @@
+     ftype = str(finding.get("type", ""))
+     if ftype in _INVENTORY_TYPES:
+         return "inventory"
+-    if ftype == "diamond_dependency" and finding.get("severity") == "info":
++    if ftype == "diamond_dependency" and not finding.get("mutable_convergence"):
+         # Reconvergent paths on a shared foundation: normal modularity.
+-        # The mutable-convergence variant stays an observation.
++        # The mutable-convergence variant stays an observation. The
++        # producer states the measured fact; no severity is consulted.
+         return "inventory"
++    if ftype == "testless_component":
++        # Singleton/pair islands are map inventory (both characterization
++        # corpora: every testless component has source_count 1, already
++        # covered by orphan/no-test-path signals). A testless island of
++        # >=3 files is a subsystem without tests: an observation.
++        try:
++            source_count = int(finding.get("source_count") or 0)
++        except (TypeError, ValueError):
++            source_count = 0
++        return "observation" if source_count >= 3 else "inventory"
+     return "observation"
+ 
+ 
+@@ -164,8 +165,9 @@
+ ) -> Tuple[str, list]:
+     """Attention from declared rules over signal combinations.
+ 
+-    No single absolute threshold earns strong, and legacy severity is
+-    never consulted: a rename of the old verdict would keep the judge.
++    No single absolute threshold earns strong. Policy verdicts and
++    baseline deltas raise attention in ``enrich_findings`` / the check
++    CLI, on top of these combination rules.
+     """
+     if observation_class(finding) == "inventory":
+         return "none", ["inventory"]
+@@ -199,19 +201,28 @@
+         return "notable", ["fan_in_zero_not_entrypoint"]
+     if ftype == "diamond_dependency":
+         return "notable", ["mutable_convergence"]
+-    if ftype == "entrypoint_high_risk":
++    if ftype == "entrypoint_hub":
+         return "strong", ["entrypoint", "hub_fan_in>=3"]
+-    if ftype == "change_risk_without_test_path":
++    if ftype == "reach_without_test_path":
+         if is_entrypoint and isinstance(fan_in, int) and fan_in >= 3:
+             return "strong", ["entrypoint", "hub_fan_in>=3", "no_test_path"]
+         return "notable", ["reach_without_test_path"]
++    if ftype == "testless_component":
++        return "notable", ["testless_component_island"]
+     if analyzer_name.startswith("perf."):
++        if finding.get("bounded_retry_guard") or finding.get("execution_context"):
++            # Producer measured a guard/context that defuses the
++            # pattern (bounded retry, CLI/tooling script): inventory-
++            # grade attention, stated from the fact, not a severity.
++            return "none", ["code_pattern_heuristic_guarded_context"]
+         return "notable", ["code_pattern_heuristic"]
+-    return "notable", [f"observation:{ftype or 'unknown'}"]
++    # No declared rule covers this type: PLW claims no signal rather
++    # than defaulting to notable (which would be medium renamed).
++    return "none", [f"unclassified_observation:{ftype or 'unknown'}"]
+ 
+ 
+ def observation_id(analyzer_name: str, finding: Dict[str, Any]) -> str:
+-    """Stable identity without severity, for baseline delta.
++    """Stable identity for baseline delta (no verdict component).
+ 
+     Subject coordinates only (file/files/cycle/boundary/...), never
+     prose, so wording changes revise in place instead of churning.
+@@ -243,9 +254,7 @@
+         "none",
+     ):
+         return str(attention["level"])
+-    return _ATTENTION_BY_LEGACY_SEVERITY.get(
+-        str(finding.get("severity", "info")), "none"
+-    )
++    return "none"
+ 
+ 
+ def enrich_findings(
+@@ -271,12 +280,24 @@
+     if not findings and not pre_inventory:
+         return result
+ 
++    calibration = shared_graph.get("calibration")
++    policy_rules = []
++    if isinstance(calibration, dict) and calibration.get("valid"):
++        policy_rules = [
++            rule for rule in (calibration.get("policy_rules") or [])
++            if isinstance(rule, dict)
++        ]
++    scan_root = str(shared_graph.get("scan_root") or ".")
++
+     unresolved = shared_graph.get("unresolved_imports")
+     unresolved_count = len(unresolved) if isinstance(unresolved, list) else 0
+     model = _ANALYZER_MODELS.get(analyzer_name)
+ 
+     def _enrich_item(finding: Dict[str, Any]) -> Dict[str, Any]:
+         item = dict(finding)
++        # Stage 4: no built-in verdict on the surface, even if an old
++        # cache or hand-built finding still carries one.
++        item.pop("severity", None)
+         item["evidence"] = {
+             key: finding[key] for key in _WITNESS_KEYS if key in finding
+         }
+@@ -292,10 +313,23 @@
+             confidence["unresolved_import_count"] = unresolved_count
+         item["confidence"] = confidence
+         level, reasons = _derive_attention(analyzer_name, finding)
+-        item["attention"] = {"level": level, "reasons": reasons}
+         item["observation_class"] = observation_class(finding)
+         item["observation_id"] = observation_id(analyzer_name, finding)
+-        item["policy"] = None
++        policy = None
++        if policy_rules:
++            from core.project_calibration import match_policy_rule
++
++            policy = match_policy_rule(
++                analyzer_name, finding, policy_rules, scan_root
++            )
++        item["policy"] = policy
++        if policy is not None:
++            reasons = reasons + [f"policy:{policy.get('rule_id')}"]
++            if policy.get("verdict") == "fail":
++                level = "strong"
++            elif level == "none":
++                level = "notable"
++        item["attention"] = {"level": level, "reasons": reasons}
+         return item
+ 
+     enriched = []
+--- a/core/project_calibration.py
++++ b/core/project_calibration.py
+@@ -8,6 +8,10 @@
+   - test_paths: repo-relative path globs marked as test or test_helper
+   - import_aliases: extra alias prefix -> repo-relative target rules merged with tsconfig paths
+   - suppress_findings: bounded finding suppressions ONLY for non-structural-invariant analyzers
++  - policy_rules: project-declared verdict rules (stage 4). The only
++    place a verdict/severity exists: an observation matching a rule
++    carries {rule_id, verdict: fail|warn, reason}; PLW itself issues
++    no verdict without one.
+   - style_preferences: optional project preferences (e.g. simplify_ignore_patterns, notes)
+ 
+ Guardrails:
+@@ -84,6 +88,7 @@
+         "test_paths": [],
+         "import_aliases": [],
+         "suppress_findings": [],
++        "policy_rules": [],
+         "style_preferences": {
+             "simplify_ignore_patterns": [],
+             "notes": "",
+@@ -299,6 +304,59 @@
+         sup_by_key[(analyzer, file_pattern, rule_type)] = entry
+     suppress_findings = [sup_by_key[k] for k in sorted(sup_by_key)]
+ 
++    raw_policy = raw.get("policy_rules", [])
++    if not isinstance(raw_policy, list):
++        raise ValueError("policy_rules must be a list")
++    policy_rules: List[Dict[str, Any]] = []
++    seen_policy_ids: Set[str] = set()
++    for idx, item in enumerate(raw_policy):
++        if not isinstance(item, dict):
++            raise ValueError(f"policy_rules[{idx}] must be an object")
++        rule_id = str(item.get("id") or "").strip()
++        if not re.match(r"^[a-z][a-z0-9_-]{0,60}$", rule_id):
++            raise ValueError(
++                f"policy_rules[{idx}].id must be a lowercase slug: {rule_id!r}"
++            )
++        if rule_id in seen_policy_ids:
++            raise ValueError(f"policy_rules[{idx}].id duplicates {rule_id!r}")
++        seen_policy_ids.add(rule_id)
++        analyzer = str(item.get("analyzer") or "").strip()
++        rule_type = str(item.get("type") or "").strip()
++        if not analyzer and not rule_type:
++            raise ValueError(
++                f"policy_rules[{idx}] needs at least one of analyzer/type; "
++                "a verdict rule must name what it judges"
++            )
++        if analyzer and not re.match(r"^[a-z][a-z0-9_.]*$", analyzer):
++            raise ValueError(f"policy_rules[{idx}].analyzer is invalid: {analyzer!r}")
++        if rule_type and not re.match(r"^[a-z][a-z0-9_]*$", rule_type):
++            raise ValueError(f"policy_rules[{idx}].type is invalid: {rule_type!r}")
++        verdict = str(item.get("verdict") or "").strip().lower()
++        if verdict not in ("fail", "warn"):
++            raise ValueError(
++                f"policy_rules[{idx}].verdict must be fail|warn: {verdict!r}"
++            )
++        file_pattern = ""
++        if item.get("file_pattern"):
++            file_pattern = normalize_repo_pattern(
++                item.get("file_pattern"),
++                field_name=f"policy_rules[{idx}].file_pattern",
++            )
++        policy_rules.append({
++            "id": rule_id,
++            "analyzer": analyzer,
++            "type": rule_type,
++            "file_pattern": file_pattern,
++            "verdict": verdict,
++            "reason": _clean_reason(
++                item.get("reason"),
++                required=True,
++                min_len=8,
++                field=f"policy_rules[{idx}].reason",
++            ),
++            **_normalize_meta_fields(item),
++        })
++
+     raw_style = raw.get("style_preferences") or {}
+     if not isinstance(raw_style, dict):
+         raise ValueError("style_preferences must be an object")
+@@ -322,6 +380,7 @@
+         "test_paths": test_paths,
+         "import_aliases": import_aliases,
+         "suppress_findings": suppress_findings,
++        "policy_rules": policy_rules,
+         "style_preferences": style_preferences,
+     }
+     if raw.get("updated_at"):
+@@ -556,6 +615,7 @@
+         + len(config.get("test_paths", []))
+         + len(config.get("import_aliases", []))
+         + len(config.get("suppress_findings", []))
++        + len(config.get("policy_rules", []))
+     )
+     return {
+         "total_rules": total_rules,
+@@ -566,6 +626,7 @@
+             "test_paths": len(config.get("test_paths", [])),
+             "import_aliases": len(config.get("import_aliases", [])),
+             "suppress_findings": len(config.get("suppress_findings", [])),
++            "policy_rules": len(config.get("policy_rules", [])),
+         },
+         "matched_files": match_counts,
+         "stale_rules": stale_rules,
+@@ -638,6 +699,67 @@
+     return False
+ 
+ 
++def policy_rule_matches(
++    rule: Dict[str, Any],
++    analyzer_name: str,
++    finding: Dict[str, Any],
++    scan_root: str,
++) -> bool:
++    """Whether one declared policy rule matches an item.
++
++    A rule matches when every selector it declares matches: analyzer,
++    observation type, and file_pattern (against file, or every file of
++    a multi-file subject). Exposed separately from first-match
++    assignment so staleness can be judged by matching, not winning:
++    an overlapping rule that loses to an earlier rule is not stale.
++    """
++    if not isinstance(rule, dict):
++        return False
++    if rule.get("analyzer") and rule["analyzer"] != analyzer_name:
++        return False
++    if rule.get("type") and str(finding.get("type") or "") != rule["type"]:
++        return False
++    pattern = str(rule.get("file_pattern") or "")
++    if pattern:
++        fp = finding.get("file")
++        if isinstance(fp, str) and fp.strip():
++            if not match_repo_glob(repo_relative_path(fp, scan_root), pattern):
++                return False
++        else:
++            multi = finding.get("source_files") or finding.get("files")
++            if not (isinstance(multi, list) and multi):
++                return False
++            rels = [
++                repo_relative_path(str(item), scan_root)
++                for item in multi if str(item).strip()
++            ]
++            if not rels or not all(
++                match_repo_glob(rel, pattern) for rel in rels
++            ):
++                return False
++    return True
++
++
++def match_policy_rule(
++    analyzer_name: str,
++    finding: Dict[str, Any],
++    rules: Sequence[Dict[str, Any]],
++    scan_root: str,
++) -> Optional[Dict[str, Any]]:
++    """First declared policy rule matching an observation, or None.
++
++    No rule -> no verdict: PLW does not judge on its own behalf.
++    """
++    for rule in rules:
++        if policy_rule_matches(rule, analyzer_name, finding, scan_root):
++            return {
++                "rule_id": rule.get("id"),
++                "verdict": rule.get("verdict"),
++                "reason": rule.get("reason"),
++            }
++    return None
++
++
+ def apply_finding_suppressions(
+     analyzer_name: str,
+     result: Dict[str, Any],
+@@ -693,7 +815,6 @@
+             suppressed.append({
+                 "analyzer": analyzer_name,
+                 "type": finding.get("type"),
+-                "severity": finding.get("severity"),
+                 "target": target_label,
+                 "file_pattern": matched_rule["file_pattern"],
+                 "reason": matched_rule["reason"],
+--- a/core/shared_graph.py
++++ b/core/shared_graph.py
+@@ -2762,6 +2762,7 @@
+                 "stale_count": audit["stale_count"],
+                 "excluded_count": len(excluded_by_calibration),
+                 "suppress_findings": cal_config.get("suppress_findings", []),
++                "policy_rules": cal_config.get("policy_rules", []),
+             }
+         else:
+             result["calibration"] = {
+--- a/core/synthesizer.py
++++ b/core/synthesizer.py
+@@ -59,14 +59,16 @@
+     if analyzers_result is None:
+         analyzers_result = run_analyzers(shared_graph)
+ 
+-    # Calculate severity counts
+-    severity_counts = {"high": 0, "medium": 0, "low": 0}
++    # Attention counts (stage 4: no built-in severity to count).
++    from core.observation_schema import attention_level as _attention_level
++
++    attention_counts = {"strong": 0, "notable": 0, "none": 0}
+     total_findings = 0
+     for res in analyzers_result.get("results", {}).values():
+         for f in res.get("findings", []):
+-            sev = f.get("severity", "low")
+-            if sev in severity_counts:
+-                severity_counts[sev] += 1
++            level = _attention_level(f)
++            if level in attention_counts:
++                attention_counts[level] += 1
+             total_findings += 1
+ 
+     total_files = shared_graph["summary"]["total_files"]
+@@ -75,15 +77,15 @@
+     summary_data = {
+         "total_files": total_files,
+         "total_findings": total_findings,
+-        "findings_by_severity": severity_counts,
++        "findings_by_attention": attention_counts,
+     }
+ 
+     return {
+-        "schema_version": "4.0.0-kernel",
++        "schema_version": "5.0.0-kernel",
+         "scan_root": scan_root,
+         "total_files": total_files,
+         "total_findings": total_findings,
+-        "findings_by_severity": severity_counts,
++        "findings_by_attention": attention_counts,
+         "unified_summary": summary_data,
+         "analyzers": analyzers_result,
+     }
+--- a/hott_kernel.py
++++ b/hott_kernel.py
+@@ -189,7 +189,8 @@
+     _CHECK_COMPACT_FINDINGS_LIMIT,
+     _CHECK_LIMIT_AUTO,
+     kernel_analyze,
+-    _count_findings_by_severity,
++    _observation_surface_summary,
++    _policy_summary,
+     _top_check_findings,
+     kernel_impact,
+     kernel_outline,

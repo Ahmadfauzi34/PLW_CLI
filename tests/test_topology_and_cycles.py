@@ -51,7 +51,7 @@ class TopologyAndCyclesTests(ArchitectureBaselineCase):
         self.assertEqual(circ1["findings"][0]["elementary_cycle_count"], 2)
         self.assertEqual(circ1["findings"][0]["runtime_cycle_count"], 1)
         self.assertEqual(circ1["findings"][0]["cycle_nature"], "runtime")
-        self.assertEqual(circ1["findings"][0]["severity"], "high")
+        self.assertNotIn("severity", circ1["findings"][0])
         self.assertEqual(circ1["summary"]["runtime_cycles"], 1)
         self.assertEqual(circ1["summary"]["type_only_cycles"], 1)
         self.assertEqual(circ1["summary"]["cyclic_scc_count"], 1)
@@ -73,7 +73,7 @@ class TopologyAndCyclesTests(ArchitectureBaselineCase):
         f2 = circ2["findings"][0]
         self.assertTrue(f2["is_type_only"])
         self.assertEqual(f2["cycle_nature"], "type_only")
-        self.assertEqual(f2["severity"], "low")
+        self.assertNotIn("severity", f2)
         self.assertEqual(f2["type_only_edge_count"], 1)
         self.assertEqual(f2["runtime_edge_count"], 1)
 
