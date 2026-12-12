@@ -1,0 +1,566 @@
+diff --git a/core/shared_graph.py b/core/shared_graph.py
+index ef13ddd..bdbd8ad 100644
+--- a/core/shared_graph.py
++++ b/core/shared_graph.py
+@@ -891,6 +891,9 @@ class _ImportResolutionState:
+     kotlin_index: _KotlinCorpusIndex
+     rust_index: _RustCorpusIndex
+     edges: List[Tuple[str, str]]
++    # Potential group-level dependencies (variant twins): never part of
++    # the certain `edges` graph; see _record_ambiguous_variant_edges.
++    ambiguous_edges: List[Dict[str, Any]]
+     unresolved_imports: List[Dict[str, Any]]
+     external_imports: List[Dict[str, Any]]
+     resolved_edge_natures: Dict[Tuple[str, str], List[str]]
+@@ -1414,6 +1417,161 @@ def _record_resolved_edge(
+     resolved_targets.append(target)
+ 
+ 
++def _kotlin_variant_twin_group(
++    state: _ImportResolutionState,
++    pkg: str,
++    member: str,
++    owners: List[str],
++) -> bool:
++    """True when every owner is a build-variant twin of one type FQN.
++
++    The (package, member) key must be a PascalCase type declared by
++    more than one file (`fqn_index`) and every pair of owners must be
++    a variant path pair (differ in exactly one segment directly under
++    src/kotlin/java). Same-named extensions or same-FQN files from
++    separate modules are not a variant group.
++    """
++    if (pkg, member) not in state.kotlin_index.fqn_index:
++        return False
++    return all(
++        _kotlin_variant_path_pair(a, b)
++        for i, a in enumerate(owners)
++        for b in owners[i + 1:]
++    )
++
++
++_KOTLIN_COMMENT_TOKEN_REGEX = re.compile(
++    r"//[^\n]*"
++    r'|"""(?:[\s\S]*?"""\"*|[\s\S]*$)'
++    r'|"(?:\\[^\n]|[^"\\\n])*\\?(?:"|(?=\n)|$)'
++    r"|'(?:\\[^\n]|[^'\\\n])*\\?(?:'|(?=\n)|$)"
++    r"|/\*"
++)
++
++
++def _kotlin_strip_comments_keep_strings(content: str) -> str:
++    """Blank Kotlin comments (incl. nested /* /* */ */), keep strings.
++
++    String-template interpolation is a real use site, so the template
++    check needs string contents — but a template written inside a
++    comment is not code and must not count.
++    """
++    if not content:
++        return content
++    out: List[str] = []
++    pos = 0
++    n = len(content)
++    while pos < n:
++        match = _KOTLIN_COMMENT_TOKEN_REGEX.search(content, pos)
++        if not match:
++            out.append(content[pos:])
++            break
++        start = match.start()
++        if start > pos:
++            out.append(content[pos:start])
++        tok = match.group(0)
++        if tok.startswith("//"):
++            out.append(" " * len(tok))
++            pos = match.end()
++        elif tok == "/*":
++            depth = 1
++            cur = match.end()
++            while cur < n and depth > 0:
++                idx_open = content.find("/*", cur)
++                idx_close = content.find("*/", cur)
++                if idx_close == -1:
++                    cur = n
++                    break
++                if idx_open != -1 and idx_open < idx_close:
++                    depth += 1
++                    cur = idx_open + 2
++                else:
++                    depth -= 1
++                    cur = idx_close + 2
++            span = content[start:cur]
++            out.append(
++                "\n".join(" " * len(line) for line in span.split("\n"))
++            )
++            pos = cur
++        else:
++            # String/char literal: kept verbatim (templates count).
++            out.append(tok)
++            pos = match.end()
++    return "".join(out)
++
++
++def _kotlin_import_name_used(
++    state: _ImportResolutionState,
++    fp: str,
++    member: str,
++    alias: Optional[str] = None,
++) -> bool:
++    """True when the imported name occurs in the importer body.
++
++    A variant-twin import with no use site is a dead import, not a
++    group dependency — it stays `kotlin_ambiguous` like any other
++    unevidenced multi-owner import. With `import ... as TB` the name
++    in scope is the alias, so the alias is what must occur. Model
++    limit: a same-named local declaration in the importer body also
++    matches — that can only over-claim group reference (potential,
++    never certain), never invent a certain edge.
++    """
++    name = alias or member
++    body = state.kotlin_index.stripped_map.get(fp)
++    if body is None:
++        body = _kotlin_strip_comments_and_strings(state.file_map.get(fp, ""))
++    body = re.sub(
++        r"^[ \t]*(?:package|import)\b[^\n]*",
++        "",
++        body,
++        flags=re.MULTILINE,
++    )
++    if re.search(rf"\b{re.escape(name)}\b", body):
++        return True
++    # String templates are real use sites (`"${TermuxBuild.NAME}/bin"`)
++    # but the stripped body blanks string contents; check the source
++    # with comments blanked (strings kept) for template interpolation
++    # of the name only, so a mere mention inside a plain string — or
++    # a template written inside a comment — does not count.
++    raw = re.sub(
++        r"^[ \t]*(?:package|import)\b[^\n]*",
++        "",
++        _kotlin_strip_comments_keep_strings(state.file_map.get(fp, "")),
++        flags=re.MULTILINE,
++    )
++    return re.search(
++        rf"\$\{{[^}}]*\b{re.escape(name)}\b|\${re.escape(name)}\b",
++        raw,
++    ) is not None
++
++
++def _record_ambiguous_variant_edges(
++    state: _ImportResolutionState,
++    fp: str,
++    raw_import: str,
++    nature: str,
++    owners: List[str],
++) -> None:
++    """Record potential group-level edges to every variant twin.
++
++    The import proves the variant GROUP is referenced; which twin a
++    given build compiles is not statically provable, so these edges
++    carry explicit ambiguous provenance and stay out of the certain
++    `edges` graph (fan_in, cycles, test reachability read certain
++    edges only). Per-variant liveness remains unproven.
++    """
++    candidates = sorted(owners)
++    for target in candidates:
++        state.ambiguous_edges.append({
++            "source": fp,
++            "target": target,
++            "resolution": "ambiguous_variant_twin",
++            "candidates": candidates,
++            "raw_import": raw_import,
++            "import_nature": nature,
++        })
++
++
+ def _resolve_relative_import(
+     state: _ImportResolutionState,
+     fp: str,
+@@ -1490,6 +1648,22 @@ def _resolve_kotlin_import(
+                             resolved_targets,
+                         )
+                     return
++                # Variant twins of one type FQN: the group is
++                # referenced, per-variant liveness is not provable.
++                # Record potential group edges with explicit ambiguous
++                # provenance instead of leaving every importer
++                # unresolved (TermuxBuild) — but only with a real use
++                # site; a dead variant import stays ambiguous, and
++                # non-variant multi-owners (extension `text`) too.
++                if _kotlin_variant_twin_group(
++                    state, key[0], key[1], owners
++                ) and _kotlin_import_name_used(
++                    state, fp, key[1], item.get("alias")
++                ):
++                    _record_ambiguous_variant_edges(
++                        state, fp, raw_import, nature, owners
++                    )
++                    return
+                 state.unresolved_imports.append({
+                     "importer": fp,
+                     "raw_import": raw_import,
+@@ -2301,6 +2475,31 @@ def _annotate_variant_shadows(
+                 node_metadata[owner]["variant_shadow_of"] = twin
+ 
+ 
++def _annotate_ambiguous_variant_groups(
++    node_metadata: Dict[str, Dict[str, Any]],
++    ambiguous_edges: List[Dict[str, Any]],
++) -> None:
++    """Mark variant twins referenced only at group level.
++
++    `fan_in` stays certain-edges-only; the potential reference is
++    explicit metadata so orphan/test/cycle consumers can report the
++    group as referenced while per-variant liveness stays unproven.
++    """
++    referenced_by: Dict[str, Set[str]] = {}
++    candidates_of: Dict[str, List[str]] = {}
++    for edge in ambiguous_edges:
++        target = edge["target"]
++        referenced_by.setdefault(target, set()).add(edge["source"])
++        candidates_of[target] = list(edge["candidates"])
++    for target, importers in referenced_by.items():
++        meta = node_metadata.get(target)
++        if meta is None:
++            continue
++        meta["fan_in_ambiguous"] = len(importers)
++        meta["variant_group_candidates"] = candidates_of[target]
++        meta["variant_group_referenced_by"] = sorted(importers)
++
++
+ def _finalize_edge_metadata(
+     raw_edges: List[Tuple[str, str]],
+     resolved_edge_natures: Dict[Tuple[str, str], List[str]],
+@@ -2457,6 +2656,7 @@ def build_shared_graph(
+         kotlin_index=kotlin_index,
+         rust_index=rust_index,
+         edges=[],
++        ambiguous_edges=[],
+         unresolved_imports=[],
+         external_imports=[],
+         resolved_edge_natures={},
+@@ -2479,6 +2679,9 @@ def build_shared_graph(
+ 
+     _compute_degree_metrics(all_files, edges, node_metadata)
+     _annotate_variant_shadows(node_metadata, kotlin_index)
++    _annotate_ambiguous_variant_groups(
++        node_metadata, resolution_state.ambiguous_edges
++    )
+     boundaries, file_to_boundary = _detect_boundaries(all_files, scan_root)
+     type_shapes = _extract_corpus_type_shapes(all_files, file_map)
+ 
+@@ -2501,6 +2704,12 @@ def build_shared_graph(
+ 
+         # Import resolution
+         "resolved_imports": resolved_imports,
++        # Potential group-level dependencies (variant twins), kept out
++        # of the certain `edges` graph; resolution is explicit.
++        "ambiguous_edges": sorted(
++            resolution_state.ambiguous_edges,
++            key=lambda e: (e["source"], e["target"], e["raw_import"]),
++        ),
+         "unresolved_imports": resolution_state.unresolved_imports,
+         "external_imports": resolution_state.external_imports,
+ 
+@@ -2521,6 +2730,7 @@ def build_shared_graph(
+             "total_boundaries": len(boundaries),
+             "total_type_shapes": sum(len(v) for v in type_shapes.values()),
+             "total_unresolved": len(resolution_state.unresolved_imports),
++            "ambiguous_edge_count": len(resolution_state.ambiguous_edges),
+             "total_external": len(resolution_state.external_imports),
+             "alias_rules_count": len(alias_rules),
+             "entrypoint_count": sum(
+diff --git a/core/analyzer_registry.py b/core/analyzer_registry.py
+index c923b66..f61c59f 100644
+--- a/core/analyzer_registry.py
++++ b/core/analyzer_registry.py
+@@ -99,6 +99,7 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
+     findings = []
+     metadata = shared_graph.get("node_metadata", {})
+     variant_shadows = []
++    variant_group_referenced = []
+ 
+     for fp, meta in metadata.items():
+         fan_in = meta.get("fan_in", 0)
+@@ -111,6 +112,19 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
+             continue
+ 
+         if fan_in == 0 and not is_entrypoint and not is_test:
++            if meta.get("fan_in_ambiguous", 0) > 0:
++                # Variant group referenced, per-variant liveness
++                # unproven: not an orphan finding, and not clean-live
++                # either — listed explicitly as potential.
++                variant_group_referenced.append({
++                    "file": fp,
++                    "status": "potential_unproven",
++                    "candidates": meta.get("variant_group_candidates", []),
++                    "referenced_by": meta.get(
++                        "variant_group_referenced_by", []
++                    ),
++                })
++                continue
+             findings.append({
+                 "type": "unreferenced_file",
+                 "severity": "low",
+@@ -124,6 +138,7 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
+ 
+     findings.sort(key=lambda f: f["file"])
+     variant_shadows.sort(key=lambda s: s["file"])
++    variant_group_referenced.sort(key=lambda s: s["file"])
+ 
+     return {
+         "analyzer": "topo.orphan",
+@@ -131,6 +146,7 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
+         "summary": {
+             "total_findings": len(findings),
+             "variant_shadow_suppressed": variant_shadows,
++            "variant_group_referenced": variant_group_referenced,
+         },
+     }
+ 
+diff --git a/core/project_calibration.py b/core/project_calibration.py
+index 965c77c..fdf50fb 100644
+--- a/core/project_calibration.py
++++ b/core/project_calibration.py
+@@ -649,7 +649,7 @@ def apply_finding_suppressions(
+     if not isinstance(result, dict) or "error" in result:
+         return result
+     raw_findings = result.get("findings")
+-    if not isinstance(raw_findings, list) or not raw_findings:
++    if not isinstance(raw_findings, list):
+         return result
+     rules = [
+         rule
+@@ -662,15 +662,22 @@ def apply_finding_suppressions(
+     scan_root = str(shared_graph.get("scan_root") or ".")
+     kept: List[Dict[str, Any]] = []
+     suppressed: List[Dict[str, Any]] = []
++    # Staleness is judged by matching, not by winning: two overlapping
++    # rules can both match one finding, and the second is still
++    # relevant even though the first suppressed it.
++    matched_by_rule: Dict[int, int] = {}
+     for finding in raw_findings:
+         if not isinstance(finding, dict):
+             kept.append(finding)
+             continue
+         matched_rule: Optional[Dict[str, Any]] = None
+-        for rule in rules:
++        for rule_index, rule in enumerate(rules):
+             if _finding_matches_rule(finding, rule, scan_root):
+-                matched_rule = rule
+-                break
++                matched_by_rule[rule_index] = (
++                    matched_by_rule.get(rule_index, 0) + 1
++                )
++                if matched_rule is None:
++                    matched_rule = rule
+         if matched_rule is None:
+             kept.append(finding)
+         else:
+@@ -689,8 +696,23 @@ def apply_finding_suppressions(
+                 "reason": matched_rule["reason"],
+             })
+ 
+-    if not suppressed:
+-        return result
++    # A suppression rule matching zero findings in this run is stale
++    # even when its pattern still matches existing files (the finding
++    # it was written for no longer occurs — e.g. variant-twin orphan
++    # suppressions after the resolver learned group edges). Matching,
++    # not suppressing: an overlapping rule that loses to an earlier
++    # rule on every finding is relevant, not stale.
++    stale_suppression_rules = [
++        {
++            "section": "suppress_findings",
++            "analyzer": analyzer_name,
++            "file_pattern": rule.get("file_pattern"),
++            "rule_type": rule.get("rule_type"),
++            "reason": "matched_zero_findings",
++        }
++        for rule_index, rule in enumerate(rules)
++        if matched_by_rule.get(rule_index, 0) == 0
++    ]
+ 
+     updated = dict(result)
+     updated["findings"] = kept
+@@ -713,6 +735,10 @@ def apply_finding_suppressions(
+         summary["low_risk"] = sum(1 for item in kept if item.get("risk_level") == "low")
+     summary["calibrated_suppressed_count"] = len(suppressed)
+     summary["calibrated_suppressed"] = suppressed
++    summary["calibration_suppression_stale_rules"] = stale_suppression_rules
++    summary["calibration_suppression_stale_count"] = len(
++        stale_suppression_rules
++    )
+     updated["summary"] = summary
+     return updated
+ 
+diff --git a/core/kernel/inspection.py b/core/kernel/inspection.py
+index a35facc..f452665 100644
+--- a/core/kernel/inspection.py
++++ b/core/kernel/inspection.py
+@@ -217,11 +217,40 @@ def kernel_analyze(
+             for r in analyzer_output.get("results", {}).values()
+             if isinstance(r, dict)
+         )
++        # Suppression rules that suppressed zero findings in this run
++        # are stale too (pattern still matches files, finding gone);
++        # only analyzers that ran can judge their rules. A rule whose
++        # pattern already matches zero files is counted once, in the
++        # graph audit above.
++        _file_stale_patterns = {
++            rule.get("file_pattern")
++            for rule in (cal_graph.get("stale_rules") or [])
++            if isinstance(rule, dict)
++            and rule.get("section") == "suppress_findings"
++        }
++        cal_suppression_stale_rules = [
++            rule
++            for r in analyzer_output.get("results", {}).values()
++            if isinstance(r, dict)
++            for rule in (
++                (r.get("summary") or {}).get(
++                    "calibration_suppression_stale_rules"
++                )
++                or []
++            )
++            if rule.get("file_pattern") not in _file_stale_patterns
++        ]
+         unified_summary["calibration_present"] = True
+         unified_summary["calibration_valid"] = bool(cal_graph.get("valid"))
+         unified_summary["calibration_digest"] = cal_graph.get("digest")
+         unified_summary["calibrated_suppressed_count"] = cal_sup_total
+-        unified_summary["calibration_stale_count"] = int(cal_graph.get("stale_count", 0) or 0)
++        unified_summary["calibration_stale_count"] = (
++            int(cal_graph.get("stale_count", 0) or 0)
++            + len(cal_suppression_stale_rules)
++        )
++        unified_summary["calibration_suppression_stale_rules"] = (
++            cal_suppression_stale_rules
++        )
+ 
+     if findings_limit is _CHECK_LIMIT_AUTO:
+         effective_limit: Optional[int] = (
+diff --git a/codebase/topology_analyzers.py b/codebase/topology_analyzers.py
+index 8c6973a..c003672 100644
+--- a/codebase/topology_analyzers.py
++++ b/codebase/topology_analyzers.py
+@@ -157,6 +157,69 @@ def analyze_circular(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
+         summary["covers_all_graph_cycles"] = len(residual_sccs) == 0
+         summary["residual_cyclic_scc_count"] = len(residual_sccs)
+ 
++    # Potential cycles through ambiguous variant-twin edges: a union
++    # SCC that only closes via group-level edges is not a runtime
++    # cycle of any single build, so it is reported labeled in the
++    # summary, never as a circular_dependency finding. A union SCC
++    # containing a certain cyclic SCC is labeled
++    # potential_extension_of_certain_cycle: the certain cycle stays a
++    # finding, only its ambiguous extension is potential.
++    ambiguous_edges = shared_graph.get("ambiguous_edges") or []
++    potential_cycles: List[Dict[str, Any]] = []
++    if ambiguous_edges:
++        ambiguous_pairs = {
++            (str(e["source"]), str(e["target"])) for e in ambiguous_edges
++        }
++        union_graph = dict(shared_graph)
++        union_graph["edges"] = list(shared_graph.get("edges", [])) + [
++            [src, tgt] for src, tgt in sorted(ambiguous_pairs)
++        ]
++        union_v, union_adj, union_loops = _build_directed_adjacency(union_graph)
++        certain_v, certain_adj, certain_loops = _build_directed_adjacency(
++            shared_graph
++        )
++        certain_scc_sets = [
++            frozenset(component)
++            for component in find_cyclic_sccs(
++                certain_v, certain_adj, certain_loops
++            )
++        ]
++        for component in find_cyclic_sccs(union_v, union_adj, union_loops):
++            members = set(component)
++            internal_ambiguous = sorted(
++                [src, tgt]
++                for src, tgt in ambiguous_pairs
++                if src in members and tgt in members
++            )
++            if not internal_ambiguous:
++                continue
++            if frozenset(component) in certain_scc_sets:
++                continue
++            # A union SCC grown from a certain cyclic SCC contains a
++            # cycle that is real in every build; only the ambiguous
++            # extension is potential. Label it as such instead of
++            # claiming the whole component is not single-build.
++            certain_subsets = sorted(
++                sorted(subset)
++                for subset in certain_scc_sets
++                if subset < members
++            )
++            entry: Dict[str, Any] = {
++                "files": component,
++                "resolution": "ambiguous_variant_twin",
++                "ambiguous_edges": internal_ambiguous,
++                "status": (
++                    "potential_extension_of_certain_cycle"
++                    if certain_subsets
++                    else "potential_not_single_build"
++                ),
++            }
++            if certain_subsets:
++                entry["certain_cycle_files"] = certain_subsets
++            potential_cycles.append(entry)
++    summary["potential_cycles"] = potential_cycles
++    summary["potential_cycle_count"] = len(potential_cycles)
++
+     return {
+         "analyzer": "topo.circular",
+         "findings": findings,
+@@ -477,6 +540,33 @@ def analyze_test_reachability(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
+         item.get("file", item.get("component_id", "")),
+     ))
+ 
++    # Variant groups reachable only through ambiguous edges: the test
++    # reaches the importer, so the GROUP is potentially test-reachable;
++    # neither variant is individually reachable in the certain graph.
++    variant_group_test_reachable: List[Dict[str, Any]] = []
++    _group_witnesses: Dict[Tuple[str, ...], Dict[str, Any]] = {}
++    for amb in shared_graph.get("ambiguous_edges") or []:
++        importer = str(amb.get("source", ""))
++        candidates = tuple(sorted(str(c) for c in amb.get("candidates", [])))
++        if not importer or not candidates or candidates in _group_witnesses:
++            continue
++        if importer in test_set:
++            witness = {"test": importer, "path": [importer]}
++        elif importer in reachable_sources and source_test_witnesses.get(importer):
++            witness = source_test_witnesses[importer][0]
++        else:
++            continue
++        _group_witnesses[candidates] = {
++            "candidates": list(candidates),
++            "status": "group_potential",
++            "resolution": "ambiguous_variant_twin",
++            "importer": importer,
++            "witness": witness,
++        }
++    variant_group_test_reachable = [
++        _group_witnesses[key] for key in sorted(_group_witnesses)
++    ]
++
+     ratio = round(len(reachable_sources) / len(production), 4) if production else 1.0
+     return {
+         "analyzer": "topo.test_reachability",
+@@ -494,6 +584,7 @@ def analyze_test_reachability(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
+         "coverage_by_test": coverage_by_test,
+         "source_test_witnesses": source_test_witnesses,
+         "unreachable_sources": unreachable_sources,
++        "variant_group_test_reachable": variant_group_test_reachable,
+         "testless_components": testless_components,
+         "summary": {
+             "total_tests": len(tests),
+@@ -510,6 +601,9 @@ def analyze_test_reachability(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
+             "isolated_test_count": sum(
+                 1 for item in findings if item.get("type") == "isolated_test"
+             ),
++            "variant_group_test_reachable_count": len(
++                variant_group_test_reachable
++            ),
+         },
+     }
+ 
