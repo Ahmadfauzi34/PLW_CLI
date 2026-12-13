@@ -30,8 +30,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Unpack verified runtime source
-        run: bash scripts/unpack_runtime_source.sh
+      - name: Operation plan preflight
+        run: python scripts/check_operation_plan_preflight.py
 
       - name: Candidate selection provenance contract
         run: python scripts/check_js_ts_candidate_provenance.py
@@ -129,9 +129,9 @@ jobs:
           if-no-files-found: error
 
   adapter-unit-tests:
-    # G4: adapter unit tests run on the unpacked tree (the adapter only
-    # exists after overlay application), the same pattern as the
-    # check_*.py contract steps above. No binary build, no artifacts.
+    # G4: adapter unit tests run on the tracked runtime source, the
+    # same pattern as the check_*.py contract steps above. No binary
+    # build, no artifacts.
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -141,41 +141,9 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Unpack verified runtime source
-        run: bash scripts/unpack_runtime_source.sh
 
       - name: Run codesearch adapter unit tests
         run: python3 -m unittest discover -s tests -v
-
-  runtime-tree-oracle:
-    # Capsule refactor stages 0+1: the tracked runtime source must be
-    # byte-identical to the capsule+overlay reconstruction. Verify the
-    # tracked tree against the committed manifest fixture, then unpack
-    # fresh and verify again; unpack must leave the tracked tree
-    # untouched (clean git diff). Build still runs from the unpack
-    # until stage 2 flips it to the tracked source.
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Verify tracked runtime source against manifest fixture
-        run: python3 scripts/runtime_tree_manifest.py verify
-
-      - name: Unpack verified runtime source
-        run: bash scripts/unpack_runtime_source.sh
-
-      - name: Verify fresh unpack against manifest fixture
-        run: python3 scripts/runtime_tree_manifest.py verify
-
-      - name: Unpack leaves tracked tree unchanged
-        run: git diff --exit-code
 
   codesearch-go-x86_64:
     runs-on: ubuntu-24.04
@@ -444,7 +412,7 @@ jobs:
             release/plw-bundle-linux-x86_64.tar.gz.sha256 \
             --target "$GITHUB_SHA" \
             --title "PLW $RELEASE_TAG" \
-            --notes "PLW $RELEASE_VERSION validated standalone binary release. Built from main after verified runtime extraction/overlay, binary-safety checks, topology/impact smoke, portable-agent doctor/orient/embedded-skill smoke, operation-plan argv round-trip and dirty revision byte-binding smoke, JS/TS/TSX/JSX simplification smoke, required Chromium/CDP proof, pinned Vite agent workflow, GLIBC 2.17/2.31 runtime execution of the digest-verified manylinux2014-built binary, target-cleanliness checks, and SHA-256 verification. Tree-sitter engine (codesearch-go): $ENGINE_VERSION (digest $ENGINE_DIGEST), paired with this binary and covered by the codesearch engine smoke test. Dual-binary archive: plw-bundle-linux-x86_64.tar.gz extracts plw + codesearch-go directly into PATH."
+            --notes "PLW $RELEASE_VERSION validated standalone binary release. Built from main tracked runtime source after operation-plan preflight, binary-safety checks, topology/impact smoke, portable-agent doctor/orient/embedded-skill smoke, operation-plan argv round-trip and dirty revision byte-binding smoke, JS/TS/TSX/JSX simplification smoke, required Chromium/CDP proof, pinned Vite agent workflow, GLIBC 2.17/2.31 runtime execution of the digest-verified manylinux2014-built binary, target-cleanliness checks, and SHA-256 verification. Tree-sitter engine (codesearch-go): $ENGINE_VERSION (digest $ENGINE_DIGEST), paired with this binary and covered by the codesearch engine smoke test. Dual-binary archive: plw-bundle-linux-x86_64.tar.gz extracts plw + codesearch-go directly into PATH."
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

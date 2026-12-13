@@ -56,17 +56,14 @@ orientation ≠ execution authority
 
 Portable-agent discovery commands are read-only with respect to target source. Any effectful validation or mutation path has its own explicit authorization and proof boundaries.
 
-## Runtime source authority (capsule refactor, stage 1)
+## Runtime source authority
 
 The runtime source (`core/`, `codebase/`, `fullstack/`, `memory/`,
 `ui/`, `bridge/`, `context/`, `skills/`, `plw_cli.py`, `agent_tool.py`,
-`hott_kernel.py`, `language_semantics.py`) is tracked in git and is
-the only place source changes are made once stage 2 lands. The capsule
-(`runtime_source/`) and overlays (`runtime_overlay/`) are a read-only
-oracle until stage 2 removes them: CI verifies the tracked tree and a
-fresh unpack both match `runtime_source/MANIFEST.json` byte-for-byte
-(`scripts/runtime_tree_manifest.py verify`). Until then logic edits
-are frozen everywhere — no runtime change in tracked source, capsule,
-or overlays between stage 1 and stage 2; stage 2 follows immediately,
-switching the build to the tracked source and deleting the capsule
-mechanism.
+`hott_kernel.py`, `language_semantics.py`) is ordinary tracked source
+and the only source of truth. Changes are direct edits with tests in
+normal commits; CI builds and smokes the binary from this source
+(`scripts/check_operation_plan_preflight.py` runs before the build).
+There is no capsule or overlay mechanism anymore (removed in capsule
+refactor stage 2, 2026-12-14; provenance in
+`docs/capsule-provenance.md`).

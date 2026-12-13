@@ -32,25 +32,19 @@ Runtime reproduction ≠ Root-cause proof
 
 ## Distribution repository
 
-This repository currently uses a verified base runtime capsule plus verified runtime overlays.
+The runtime source is ordinary tracked source in this repository.
 
 ```text
-runtime_source/plw-runtime-src.tar.gz
-    ↓ SHA-256 verification
-base runtime source
+tracked runtime source (core/, codebase/, ..., plw_cli.py)
     ↓
-runtime_overlay/*
-    ↓ overlay SHA-256 + patch dry-run
-current runtime source
-    ↓
-binary-safety checks
+operation-plan preflight + binary-safety checks
     ↓
 PyInstaller one-file build
     ↓
 standalone binary smoke tests
 ```
 
-The released executable does not need the capsule or overlay files at runtime.
+The released executable does not need the source tree at runtime.
 
 ## Runtime state
 
@@ -70,4 +64,9 @@ Chromium/Chrome is an external optional runtime dependency. Browser-backed comma
 
 ## Source normalization
 
-The capsule/overlay layout is a reproducible bootstrap transport. A future repository-maintenance milestone may normalize the runtime into ordinary browsable Git source files, but that change must preserve the same binary and validation contracts.
+Done 2026-12-14 (capsule refactor stages 0–2): the runtime was
+normalized from a capsule tarball plus 20 overlay patches into
+ordinary browsable Git source, proven byte-for-byte against the
+reconstruction before the capsule was deleted. Provenance:
+docs/capsule-provenance.md. Binary and validation contracts were
+preserved unchanged.

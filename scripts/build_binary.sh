@@ -8,7 +8,7 @@ BUILD_PYTHON="${PLW_BUILD_PYTHON:-python}"
 "$BUILD_PYTHON" scripts/check_binary_safety.py
 
 if [[ ! -f plw_cli.py ]]; then
-  echo "plw_cli.py is missing; import the clean runtime source before building." >&2
+  echo "plw_cli.py is missing; build from a full PLW checkout (tracked runtime source)." >&2
   exit 2
 fi
 

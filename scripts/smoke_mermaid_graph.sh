@@ -11,9 +11,6 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-if [ -z "${1:-}" ] && [ ! -f "$ROOT_DIR/plw_cli.py" ]; then
-  bash "$ROOT_DIR/scripts/unpack_runtime_source.sh" >/dev/null
-fi
 
 PLW_SMOKE_BIN="${1:-}" python3 - <<'PY'
 import json

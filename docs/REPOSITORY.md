@@ -5,37 +5,34 @@ This repository has two audiences:
 1. users who download a standalone PLW binary;
 2. maintainers who reproduce and validate that binary.
 
-## Current build-source layout
+## Build-source layout
 
 ```text
-runtime_source/
-    verified base capsule
+core/ codebase/ fullstack/ memory/ ui/ bridge/ context/ skills/
+    tracked runtime source (plw_cli.py, agent_tool.py,
+    hott_kernel.py, language_semantics.py at root)
 
-runtime_overlay/
-    small verified runtime deltas
+codesearch-go/
+    tree-sitter engine source (paired binary, digest-pinned
+    in core/codesearch_engine.py)
 
 scripts/
-    extraction, overlay, build and standalone validation
+    build, safety, preflight and standalone validation
 
 .github/workflows/
     CI and tagged release publication
 ```
 
-The base capsule is intentionally immutable for a given baseline. Runtime overlays are deterministic deltas and are verified before application.
+CI builds and tests directly from the tracked source; there is no
+extraction or patch-application step. Changes are ordinary commits
+with tests.
 
-## Why overlays are chunked
+## History
 
-The current GitHub bootstrap path may transport a runtime overlay as ordered Base64 chunks. CI reconstructs the patch, verifies its SHA-256, performs a patch dry-run, and only then applies it to the verified base source.
-
-Chunking is a repository transport detail; it is not part of PLW runtime behavior.
-
-## Long-term cleanup
-
-A future maintenance-only milestone should normalize the validated runtime into ordinary source files tracked directly by Git while preserving:
-
-- the same CLI behavior;
-- the same binary-safety invariants;
-- the same standalone smoke tests;
-- reproducible release assets.
-
-That normalization should be reviewed separately from analyzer feature changes.
+Until capsule refactor stage 2 (2026-12-14) the runtime source was
+reconstructed at build time from a digest-pinned capsule tarball
+plus 20 stacked overlay patches. Stages 0+1 tracked the source
+byte-for-byte against that reconstruction (tree-identity manifest
+oracle, PR #53); stage 2 deleted the capsule mechanism. The
+one-time provenance archive is docs/capsule-provenance.md; the
+capsule and patches remain in git history before stage 2.

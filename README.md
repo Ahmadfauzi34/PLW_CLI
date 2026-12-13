@@ -216,13 +216,14 @@ XDG_CACHE_HOME/plw
 ```text
 .github/workflows/      CI / binary release
 docs/                   user + architecture documentation
-runtime_source/         digest-pinned base runtime capsule
-runtime_overlay/        digest-pinned validated runtime overlays
+core/ codebase/ fullstack/ memory/ ui/ bridge/ context/ skills/
+                        tracked runtime source (plw_cli.py at root)
+codesearch-go/          tree-sitter engine source (paired binary)
 scripts/                build, safety and standalone smoke checks
 VERSION                 next development version
 ```
 
-The capsule/overlay layout is a reproducible build transport. Released users receive a single executable; target repositories do not need these files.
+The runtime source is ordinary tracked source; CI builds the single executable directly from it. Released users receive that executable; target repositories do not need the source tree. (Until 2026-12 the source was reconstructed from a capsule tarball plus overlay patches — see docs/capsule-provenance.md.)
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [BINARY_DISTRIBUTION.md](BINARY_DISTRIBUTION.md).
 
@@ -230,21 +231,20 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [BINARY_DISTRIBUTION.md](BI
 
 A release binary must pass from the **built executable**, not only from Python source:
 
-1. verified base runtime extraction;
-2. verified runtime overlay application;
-3. binary-safety guard;
-4. source smoke;
-5. one-file binary build;
-6. standalone topology/impact smoke;
-7. standalone portable-agent smoke;
-8. standalone JS/TS/TSX/JSX simplification smoke;
-9. standalone UI static analysis;
-10. argv round-trip and dirty Git-visible byte binding from the built binary;
-11. required Chromium/CDP proof from a separate job;
-12. pinned Vite target-first agent flow consuming the same binary artifact;
-13. target-repository pollution checks;
-14. SHA-256 verification before release publication;
-15. paired codesearch engine smoke (defs/callers/related/search,
+1. operation-plan preflight on the tracked source;
+2. binary-safety guard;
+3. source smoke;
+4. one-file binary build;
+5. standalone topology/impact smoke;
+6. standalone portable-agent smoke;
+7. standalone JS/TS/TSX/JSX simplification smoke;
+8. standalone UI static analysis;
+9. argv round-trip and dirty Git-visible byte binding from the built binary;
+10. required Chromium/CDP proof from a separate job;
+11. pinned Vite target-first agent flow consuming the same binary artifact;
+12. target-repository pollution checks;
+13. SHA-256 verification before release publication;
+14. paired codesearch engine smoke (defs/callers/related/search,
     orient dynamic context, topology layer, batch, index state, and
     the schema + digest-pin contract check) from the exact release
     artifacts.

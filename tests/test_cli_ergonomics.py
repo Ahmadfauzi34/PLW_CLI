@@ -1,4 +1,4 @@
-"""CLI flags, compact output, help/submodes, uniform --json normalization, and overlay sync invariants."""
+"""CLI flags, compact output, help/submodes, and uniform --json normalization."""
 from __future__ import annotations
 
 import io
@@ -791,7 +791,7 @@ class CliErgonomicsTests(ArchitectureBaselineCase):
             self.assertEqual(sys_exit.exception.code, 2)
 
     def test_calibration_ux_v18_uniform_output_json_flag_normalization(self) -> None:
-        """Consolidated calibration overlay + uniform --output/--format json normalization."""
+        """Calibration UX + uniform --output/--format json normalization."""
         import io
         import tempfile
         from contextlib import redirect_stderr, redirect_stdout
@@ -886,36 +886,12 @@ class CliErgonomicsTests(ArchitectureBaselineCase):
             payload = json.loads(buf.getvalue())
             self.assertIn("Invalid output mode", payload.get("error", ""))
 
-        # 6. Baked capsule & overlay integrity: superseded calibration overlays stay absent and capsule digest verifies
-        import hashlib
-        import re
+        # 6. Capsule mechanism stays deleted (capsule refactor stage 2):
+        # runtime source is tracked directly; provenance is archived.
         repo_root = Path(plw_cli.__file__).resolve().parent
-        overlay_dir = repo_root / "runtime_overlay"
-        capsule_path = repo_root / "runtime_source" / "plw-runtime-src.tar.gz"
-        manifest_path = repo_root / "runtime_source" / "CAPSULE_SHA256"
-        self.assertTrue(capsule_path.is_file())
-        self.assertTrue(manifest_path.is_file())
-        expected_sha = manifest_path.read_text(encoding="utf-8").split()[0]
-        actual_sha = hashlib.sha256(capsule_path.read_bytes()).hexdigest()
-        self.assertEqual(actual_sha, expected_sha)
-        self.assertIn(expected_sha, (overlay_dir / "README.md").read_text(encoding="utf-8"))
-        self.assertFalse(
-            (overlay_dir / "calibration_ux_consolidated_v1").exists(),
-            "Baked overlay calibration_ux_consolidated_v1 should be folded into runtime_source capsule",
-        )
-        for v in range(3, 18):
-            self.assertFalse(
-                (overlay_dir / f"calibration_ux_v{v}").exists(),
-                f"Superseded overlay calibration_ux_v{v} should not exist",
-            )
-        # Every overlay directory on disk must be registered in scripts/apply_runtime_overlays.sh
-        apply_script = (repo_root / "scripts" / "apply_runtime_overlays.sh").read_text(encoding="utf-8")
-        registered = set(
-            re.findall(r'^apply_(?:b64|reviewable)_overlay\s+"([^"]+)"', apply_script, re.M)
-        )
-        on_disk = {d.name for d in overlay_dir.iterdir() if d.is_dir()}
-        self.assertEqual(on_disk, registered, "Orphan or missing runtime_overlay directories")
-
+        self.assertFalse((repo_root / "runtime_source").exists())
+        self.assertFalse((repo_root / "runtime_overlay").exists())
+        self.assertTrue((repo_root / "docs" / "capsule-provenance.md").is_file())
 
 if __name__ == "__main__":
     unittest.main()
