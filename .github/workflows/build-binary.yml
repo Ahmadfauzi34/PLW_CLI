@@ -148,6 +148,35 @@ jobs:
       - name: Run codesearch adapter unit tests
         run: python3 -m unittest discover -s tests -v
 
+  runtime-tree-oracle:
+    # Capsule refactor stages 0+1: the tracked runtime source must be
+    # byte-identical to the capsule+overlay reconstruction. Verify the
+    # tracked tree against the committed manifest fixture, then unpack
+    # fresh and verify again; unpack must leave the tracked tree
+    # untouched (clean git diff). Build still runs from the unpack
+    # until stage 2 flips it to the tracked source.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify tracked runtime source against manifest fixture
+        run: python3 scripts/runtime_tree_manifest.py verify
+
+      - name: Unpack verified runtime source
+        run: bash scripts/unpack_runtime_source.sh
+
+      - name: Verify fresh unpack against manifest fixture
+        run: python3 scripts/runtime_tree_manifest.py verify
+
+      - name: Unpack leaves tracked tree unchanged
+        run: git diff --exit-code
+
   codesearch-go-x86_64:
     runs-on: ubuntu-24.04
     steps:
