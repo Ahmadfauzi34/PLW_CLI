@@ -1,0 +1,509 @@
+--- a/core/project_calibration.py
++++ b/core/project_calibration.py
+@@ -565,18 +565,25 @@
+     *,
+     scan_root: str = ".",
+ ) -> Dict[str, Any]:
+-    """Audit how many files each rule in calibration matches and report stale rules."""
++    """Audit how many files each rule in calibration matches and report stale rules.
++
++    ``matched_files[section]`` counts distinct source files matched
++    by at least one rule in the section (union over rules, so
++    overlapping patterns never double-count a file);
++    ``import_aliases`` counts aliases whose target exists, since an
++    alias has no file pattern of its own.
++    """
+     stale_rules: List[Dict[str, Any]] = []
+     match_counts: Dict[str, int] = {}
+ 
+     def _audit_section(section: str, key: str = "pattern") -> None:
+         rules = config.get(section, []) or []
+-        matched = 0
++        matched_files: Set[str] = set()
+         for item in rules:
+             pat = item[key]
+             hits = [rp for rp in rel_paths if match_repo_glob(rp, pat)]
+             if hits:
+-                matched += len(hits)
++                matched_files.update(hits)
+             else:
+                 stale_entry: Dict[str, Any] = {
+                     "section": section,
+@@ -588,13 +595,38 @@
+                     if item.get("rule_type"):
+                         stale_entry["rule_type"] = item.get("rule_type")
+                 stale_rules.append(stale_entry)
+-        match_counts[section] = matched
++        match_counts[section] = len(matched_files)
+ 
+     _audit_section("exclude_paths")
+     _audit_section("entrypoints")
+     _audit_section("test_paths")
+     _audit_section("suppress_findings", key="file_pattern")
+ 
++    # Policy rules are audited at file level only: a declared
++    # file_pattern matching zero source files is stale here, so
++    # `calibrate status` and `check` agree on file-level staleness.
++    # Match-level staleness (pattern matches files, zero items match)
++    # needs an analyzer run and stays with `check`. Rules without a
++    # file_pattern cannot be judged from file paths alone.
++    policy_matched_files: Set[str] = set()
++    for item in config.get("policy_rules", []) or []:
++        if not isinstance(item, dict):
++            continue
++        pat = str(item.get("file_pattern") or "")
++        if not pat:
++            continue
++        hits = [rp for rp in rel_paths if match_repo_glob(rp, pat)]
++        if hits:
++            policy_matched_files.update(hits)
++        else:
++            stale_rules.append({
++                "section": "policy_rules",
++                "rule_id": item.get("id"),
++                "file_pattern": pat,
++                "reason": "matched_zero_source_files",
++            })
++    match_counts["policy_rules"] = len(policy_matched_files)
++
+     alias_matched = 0
+     for item in config.get("import_aliases", []) or []:
+         if _alias_target_exists(scan_root, item["target"], rel_paths):
+@@ -629,6 +661,11 @@
+             "policy_rules": len(config.get("policy_rules", [])),
+         },
+         "matched_files": match_counts,
++        "matched_files_semantics": (
++            "distinct source files matched by at least one rule in "
++            "the section (union over rules); import_aliases counts "
++            "aliases whose target exists"
++        ),
+         "stale_rules": stale_rules,
+         "stale_count": len(stale_rules),
+     }
+@@ -654,6 +691,10 @@
+             stale_by_section.setdefault(sec, set()).add(
+                 (str(s.get("analyzer") or ""), str(s.get("file_pattern") or ""), str(s.get("rule_type") or ""))
+             )
++        elif sec == "policy_rules":
++            stale_by_section.setdefault(sec, set()).add(
++                (str(s.get("rule_id") or ""),)
++            )
+         elif sec == "import_aliases":
+             stale_by_section.setdefault(sec, set()).add((str(s.get("prefix") or ""),))
+         else:
+@@ -675,16 +716,37 @@
+         updated["import_aliases"] = [
+             r for r in updated.get("import_aliases", []) if (r["prefix"],) not in drop_alias
+         ]
++    if "policy_rules" in stale_by_section:
++        drop_policy = stale_by_section["policy_rules"]
++        updated["policy_rules"] = [
++            r
++            for r in updated.get("policy_rules", [])
++            if (str(r.get("id") or ""),) not in drop_policy
++        ]
+     return validate_calibration_payload(updated), stale
+ 
+ 
++def _finding_type_names(finding: Dict[str, Any]) -> Set[str]:
++    """Type names a rule may match: current type plus declared aliases.
++
++    Renamed observation types publish their legacy name in
++    ``type_aliases`` for one release so project rules written against
++    the old name keep matching instead of reading stale.
++    """
++    names = {str(finding.get("type") or "")}
++    aliases = finding.get("type_aliases")
++    if isinstance(aliases, list):
++        names.update(str(alias) for alias in aliases if str(alias).strip())
++    return names
++
++
+ def _finding_matches_rule(
+     finding: Dict[str, Any],
+     rule: Dict[str, Any],
+     scan_root: str,
+ ) -> bool:
+     rule_type = str(rule.get("rule_type") or "").strip()
+-    if rule_type and str(finding.get("type") or "") != rule_type:
++    if rule_type and rule_type not in _finding_type_names(finding):
+         return False
+     pattern = str(rule.get("file_pattern") or "")
+     if not pattern:
+@@ -717,7 +779,7 @@
+         return False
+     if rule.get("analyzer") and rule["analyzer"] != analyzer_name:
+         return False
+-    if rule.get("type") and str(finding.get("type") or "") != rule["type"]:
++    if rule.get("type") and rule["type"] not in _finding_type_names(finding):
+         return False
+     pattern = str(rule.get("file_pattern") or "")
+     if pattern:
+--- a/core/kernel/inspection.py
++++ b/core/kernel/inspection.py
+@@ -264,13 +264,24 @@
+         ]
+         # Suppression rules naming an analyzer that no longer exists
+         # (e.g. topo.risk, removed in stage 3) match zero findings by
+-        # construction: stale, stated instead of silently inert.
++        # construction: stale, stated instead of silently inert. A
++        # rule naming a known analyzer that did not run (opt-in
++        # perf.* in a structural check, or a partial --analyzers
++        # selection) is not judged — same guard as _policy_summary.
+         _ran_analyzers = set(analyzer_output.get("results", {}).keys())
++        try:
++            from core.analyzer_registry import get_available_analyzers
++
++            _known_analyzers = set(get_available_analyzers())
++        except Exception:
++            _known_analyzers = set(_ran_analyzers)
+         for rule in cal_graph.get("suppress_findings") or []:
+             if not isinstance(rule, dict):
+                 continue
+             if rule.get("analyzer") in _ran_analyzers:
+                 continue
++            if rule.get("analyzer") in _known_analyzers:
++                continue  # known analyzer did not run: not judged
+             if rule.get("file_pattern") in _file_stale_patterns:
+                 continue
+             cal_suppression_stale_rules.append({
+@@ -287,6 +298,22 @@
+         policy_stale_rules = (
+             (unified_summary.get("policy") or {}).get("stale_rules") or []
+         )
++        # A policy rule whose file_pattern matches zero source files
++        # is already counted once in the graph audit above
++        # (cal_graph stale_count); its match-level stale entry here
++        # is the same rule, not a second stale rule.
++        _file_stale_policy_ids = {
++            rule.get("rule_id")
++            for rule in (cal_graph.get("stale_rules") or [])
++            if isinstance(rule, dict)
++            and rule.get("section") == "policy_rules"
++        }
++        if _file_stale_policy_ids:
++            policy_stale_rules = [
++                rule
++                for rule in policy_stale_rules
++                if rule.get("rule_id") not in _file_stale_policy_ids
++            ]
+         unified_summary["calibration_stale_count"] = (
+             int(cal_graph.get("stale_count", 0) or 0)
+             + len(cal_suppression_stale_rules)
+@@ -875,28 +902,120 @@
+     correlations: List[Dict[str, Any]] = []
+     results = analyzer_output.get("results", {})
+ 
+-    # 1. Isomorphic types across boundaries
+-    iso_res = results.get("hott.isomorphism", {}).get("findings", [])
+-    if iso_res:
+-        for finding in iso_res:
+-            if finding.get("type") == "structural_isomorphism":
+-                file_a = finding.get("file", "")
+-                file_b = finding.get("file_b", "")
+-                space_a = finding.get("space_a", {})
+-                space_b = finding.get("space_b", {})
+-                correlations.append({
+-                    "type": "boundary_isomorphism",
+-                    "file": file_a,
+-                    "file_b": file_b,
+-                    "type_name_a": space_a.get("name", "unknown"),
+-                    "type_name_b": space_b.get("name", "unknown"),
+-                    "isomorphism_confidence": finding.get("isomorphism_confidence", 0.0),
+-                    "observation": (
+-                        f"Isomorphic types '{space_a.get('name')}' ({file_a}) and "
+-                        f"'{space_b.get('name')}' ({file_b}) reside in a boundary structure. "
+-                        f"Type duplication correlates with boundary surface."
+-                    ),
+-                })
++    # 1. Isomorphic types across boundaries. Since stage 3 the
++    # isomorphism entries live in inventory, aggregated per shape
++    # signature (one entry, member list) — reading only findings
++    # silently killed this correlation. Emit one correlation per
++    # (signature, unordered boundary pair), never one per type pair,
++    # so a large same-shape family cannot explode the surface.
++    iso_block = results.get("hott.isomorphism", {})
++    iso_entries = [
++        entry
++        for entry in (
++            list(iso_block.get("findings") or [])
++            + list(iso_block.get("inventory") or [])
++        )
++        if isinstance(entry, dict)
++        and entry.get("type") == "structural_isomorphism"
++    ]
++    if iso_entries:
++        file_to_boundary = graph.get("file_to_boundary", {}) or {}
++        # Normalize aggregated entries and legacy pair entries (old
++        # analyzer cache) into signature -> {(name, file)} members.
++        signatures: Dict[tuple, Dict[str, Any]] = {}
++        for entry in iso_entries:
++            members = entry.get("members")
++            if not (isinstance(members, list) and members):
++                members = [
++                    {
++                        "name": (entry.get("space_a") or {}).get("name"),
++                        "file": entry.get("file"),
++                    },
++                    {
++                        "name": (entry.get("space_b") or {}).get("name"),
++                        "file": entry.get("file_b"),
++                    },
++                ]
++            props = entry.get("shape_signature") or entry.get("properties")
++            if not isinstance(props, list):
++                props = (entry.get("space_a") or {}).get("properties") or []
++            key = tuple(str(p) for p in props)
++            bucket = signatures.setdefault(key, {
++                "properties": list(props),
++                "members": {},
++                "confidence": 0.0,
++            })
++            # Legacy pair entries for one signature may carry
++            # differing confidences; take the max so the result
++            # does not depend on cache entry order.
++            try:
++                entry_confidence = float(
++                    entry.get("isomorphism_confidence") or 0.0
++                )
++            except (TypeError, ValueError):
++                entry_confidence = 0.0
++            bucket["confidence"] = max(
++                bucket["confidence"], entry_confidence
++            )
++            for member in members:
++                if not isinstance(member, dict):
++                    continue
++                name = str(member.get("name") or "")
++                mfile = str(member.get("file") or "")
++                if name and mfile:
++                    bucket["members"][(mfile, name)] = {
++                        "name": name,
++                        "file": mfile,
++                    }
++        for key in sorted(signatures):
++            bucket = signatures[key]
++            members = [
++                bucket["members"][k] for k in sorted(bucket["members"])
++            ]
++            if len(members) < 2:
++                continue
++            by_boundary: Dict[str, List[Dict[str, Any]]] = {}
++            for member in members:
++                boundary = str(
++                    file_to_boundary.get(member["file"]) or ""
++                )
++                by_boundary.setdefault(boundary, []).append(member)
++            boundaries = sorted(by_boundary)
++            for i, boundary_a in enumerate(boundaries):
++                for boundary_b in boundaries[i:]:
++                    group_a = by_boundary[boundary_a]
++                    group_b = by_boundary[boundary_b]
++                    if boundary_a == boundary_b:
++                        if len(group_a) < 2:
++                            continue
++                        rep_a, rep_b = group_a[0], group_a[1]
++                        pair_count = len(group_a) * (len(group_a) - 1) // 2
++                    else:
++                        rep_a, rep_b = group_a[0], group_b[0]
++                        pair_count = len(group_a) * len(group_b)
++                    correlations.append({
++                        "type": "boundary_isomorphism",
++                        "file": rep_a["file"],
++                        "file_b": rep_b["file"],
++                        "type_name_a": rep_a["name"],
++                        "type_name_b": rep_b["name"],
++                        "boundary_a": boundary_a or None,
++                        "boundary_b": boundary_b or None,
++                        "shape_signature": bucket["properties"],
++                        "member_count": len(members),
++                        "pair_count": pair_count,
++                        "isomorphism_confidence": bucket["confidence"],
++                        "observation": (
++                            f"{len(members)} type spaces share one shape "
++                            f"({len(bucket['properties'])} properties); "
++                            f"{pair_count} isomorphic pair(s) between "
++                            f"boundary '{boundary_a or '(none)'}' and "
++                            f"'{boundary_b or '(none)'}' "
++                            f"(e.g. '{rep_a['name']}' ({rep_a['file']}) and "
++                            f"'{rep_b['name']}' ({rep_b['file']})). "
++                            f"Type duplication correlates with boundary surface."
++                        ),
++                    })
+ 
+     # 2. Orphan files with performance issues
+     orphan_res = results.get("topo.orphan", {}).get("findings", [])
+@@ -959,7 +1078,11 @@
+                 ),
+             })
+ 
+-    correlations.sort(key=lambda c: (c.get("type", ""), c.get("file", "")))
++    correlations.sort(key=lambda c: (
++        c.get("type", ""), c.get("file", ""), c.get("file_b", ""),
++        str(c.get("boundary_a") or ""), str(c.get("boundary_b") or ""),
++        json.dumps(c.get("shape_signature") or []),
++    ))
+     return correlations
+ 
+ 
+--- a/codebase/hott_analyzers.py
++++ b/codebase/hott_analyzers.py
+@@ -204,64 +204,80 @@
+ def analyze_isomorphism(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
+     """
+     Migrated dari type_isomorphism_observer.py.
+-    Mendeteksi pasangan type/interface yang secara struktural isomorfik.
++    Mendeteksi type/interface yang secara struktural isomorfik.
+ 
+     Menggunakan shared_graph["type_shapes"] yang sudah di-extract
+     oleh SharedGraph builder. Tidak perlu parse file lagi.
++
++    Entries are aggregated per shape signature: one inventory entry
++    per identical property set, carrying the full member list and
++    the pair count it stands for. One entry per pair is
++    combinatorial (N same-shape types -> N(N-1)/2 entries) and
++    drowns analyze/cache payloads on large corpora; the aggregated
++    entry states the same measured fact once.
+     """
+-    findings: List[Dict[str, Any]] = []
+     type_shapes = shared_graph.get("type_shapes", {})
+ 
+-    # Kumpulkan semua type entries: (file, type_name, properties)
+-    all_types: List[Tuple[str, str, List[str]]] = []
++    # Kelompokkan type per signature (property list terurut identik)
++    by_signature: Dict[Tuple[str, ...], List[Dict[str, str]]] = {}
++    total_shapes = 0
+     for file_path, shapes in sorted(type_shapes.items()):
+         for type_name, props in sorted(shapes.items()):
+-            all_types.append((file_path, type_name, props))
+-
+-    # Bandingkan setiap pair
+-    for i in range(len(all_types)):
+-        for j in range(i + 1, len(all_types)):
+-            file_a, name_a, props_a = all_types[i]
+-            file_b, name_b, props_b = all_types[j]
+-
+-            # Skip jika di file yang sama dan nama sama (diri sendiri)
+-            if file_a == file_b and name_a == name_b:
++            total_shapes += 1
++            if not props:
+                 continue
++            by_signature.setdefault(tuple(props), []).append({
++                "name": type_name,
++                "file": file_path,
++            })
+ 
+-            # Isomorfik jika property sets identik dan tidak kosong
+-            if props_a == props_b and len(props_a) > 0:
+-                findings.append({
+-                    "type": "structural_isomorphism",
+-                    "file": file_a,
+-                    "file_b": file_b,
+-                    "space_a": {
+-                        "name": name_a,
+-                        "file": file_a,
+-                        "property_count": len(props_a),
+-                        "properties": props_a,
+-                    },
+-                    "space_b": {
+-                        "name": name_b,
+-                        "file": file_b,
+-                        "property_count": len(props_b),
+-                        "properties": props_b,
+-                    },
+-                    "isomorphism_confidence": 0.95,
+-                    "observation": (
+-                        f"Type spaces '{name_a}' ({file_a}) and '{name_b}' ({file_b}) "
+-                        f"are structurally isomorphic ({len(props_a)} properties: {', '.join(props_a[:5])}{'...' if len(props_a) > 5 else ''})."
+-                    ),
+-                    "invariant": "univalence_candidate",
+-                })
++    findings: List[Dict[str, Any]] = []
++    pair_count_total = 0
++    for signature in sorted(by_signature):
++        members = sorted(
++            by_signature[signature],
++            key=lambda m: (m["file"], m["name"]),
++        )
++        if len(members) < 2:
++            continue
++        pair_count = len(members) * (len(members) - 1) // 2
++        pair_count_total += pair_count
++        props = list(signature)
++        member_label = ", ".join(
++            f"'{m['name']}' ({m['file']})" for m in members[:4]
++        )
++        if len(members) > 4:
++            member_label += f", +{len(members) - 4} more"
++        findings.append({
++            "type": "structural_isomorphism",
++            "file": members[0]["file"],
++            "files": sorted({m["file"] for m in members}),
++            "shape_signature": props,
++            "properties": props,
++            "property_count": len(props),
++            "members": members,
++            "member_count": len(members),
++            "pair_count": pair_count,
++            "isomorphism_confidence": 0.95,
++            "observation": (
++                f"{len(members)} type spaces share an identical shape "
++                f"({len(props)} properties: {', '.join(props[:5])}"
++                f"{'...' if len(props) > 5 else ''}): {member_label}. "
++                f"Aggregated per shape signature; stands for "
++                f"{pair_count} isomorphic pair(s)."
++            ),
++            "invariant": "univalence_candidate",
++        })
+ 
+-    findings.sort(key=lambda f: (f["file"], f["space_a"]["name"]))
++    findings.sort(key=lambda f: (f["file"], f["members"][0]["name"]))
+ 
+     return {
+         "analyzer": "hott.isomorphism",
+         "findings": findings,
+         "summary": {
+-            "total_shapes": len(all_types),
+-            "isomorphic_pair_count": len(findings),
++            "total_shapes": total_shapes,
++            "isomorphic_pair_count": pair_count_total,
++            "isomorphic_signature_count": len(findings),
+         },
+     }
+ 
+--- a/core/cli/help_text.py
++++ b/core/cli/help_text.py
+@@ -67,9 +67,9 @@
+ 
+ 2. Analysis, quality & context
+   plw check [root] [--analyzers a,b] [--limit N] [--all] [--compact] [--json] [--fail-on-policy] [--baseline check.json]
+-      -> Structural observation map (topo.* + hott.* by default; --include-perf opts into coding-pattern heuristics); no built-in severity or verdict — verdicts only from project policy_rules in .plw/calibration.json; --fail-on-policy exits 2 on a fail verdict; --baseline raises new observations to strong attention
++      -> Structural observation map (topo.* + hott.* by default; --include-perf opts into coding-pattern heuristics); no built-in severity or verdict — verdicts only from project policy_rules in .plw/calibration.json; --fail-on-policy exits 2 on a fail verdict; --baseline raises new observations to strong attention. Stale suppressions for analyzers that did not run (opt-in perf.* by default) are not judged here: they surface only via plw calibrate status (file level) or a run that actually executes the analyzer (--include-perf)
+   plw calibrate <status|init|add|remove|prune|suggest> [root] [--kind K] [--pattern PAT] [--reason TEXT] [--dry-run] [--json] [--fail-on-stale]
+-      -> Project-scoped recursive minor calibration (.plw/calibration.json: entrypoints, test helpers, aliases, ignore_dirs, bounded suppressions); --fail-on-stale (status only) exits 2 when any rule matches zero source files
++      -> Project-scoped recursive minor calibration (.plw/calibration.json: entrypoints, test helpers, aliases, ignore_dirs, bounded suppressions); --fail-on-stale (status only) exits 2 when any rule matches zero source files. This is also where stale perf.* suppressions surface at file level, since default plw check does not run perf.* and never judges their staleness; match-level staleness needs plw check --include-perf
+   plw steer [root] [--json]
+       -> Cross-domain architectural steering guidance
+   plw simplify [root] [--reference stable-root] [--json]
+--- a/core/cli/calibration_cmds.py
++++ b/core/cli/calibration_cmds.py
+@@ -94,7 +94,9 @@
+     parser.add_argument("--added-by", default="agent", dest="added_by")
+     parser.add_argument("--allow-unmatched", action="store_true", dest="allow_unmatched")
+     parser.add_argument("--fail-on-stale", action="store_true", dest="fail_on_stale",
+-                        help="status only: exit 2 when any calibration rule matches zero source files")
++                        help="status only: exit 2 when any calibration rule matches zero source files; "
++                             "stale perf.* suppressions surface here (file level) or via "
++                             "plw check --include-perf (match level), never in a default check")
+     parser.add_argument("--dry-run", action="store_true", dest="dry_run")
+     parser.add_argument("--json", action="store_true", dest="as_json")
+     opts = _parse_cli_args(parser, args)
+@@ -164,6 +166,7 @@
+                 "counts": audit["counts"],
+                 "total_rules": audit["total_rules"],
+                 "matched_files": audit["matched_files"],
++                "matched_files_semantics": audit["matched_files_semantics"],
+                 "stale_rules": audit["stale_rules"],
+                 "stale_count": audit["stale_count"],
+                 "config": cfg,
