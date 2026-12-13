@@ -66,7 +66,7 @@ class CliErgonomicsTests(ArchitectureBaselineCase):
                         "findings": [
                             {
                                 "type": "topological_cycle",
-                                "severity": "medium",
+                                "attention": {"level": "notable", "reasons": ["fixture"]},
                                 "cycle_basis": [{"id": i} for i in range(12)],
                             }
                         ]
@@ -251,7 +251,7 @@ class CliErgonomicsTests(ArchitectureBaselineCase):
         many_findings = [
             {
                 "type": "async_waterfall",
-                "severity": "high",
+                "attention": {"level": "strong", "reasons": ["fixture"]},
                 "file": f"src/f{i:02d}.ts",
                 "observation": f"Synthetic high finding #{i} for envelope compaction test.",
             }
@@ -263,7 +263,7 @@ class CliErgonomicsTests(ArchitectureBaselineCase):
                     "findings": [
                         {
                             "type": "independent_cycles",
-                            "severity": "medium",
+                            "attention": {"level": "notable", "reasons": ["fixture"]},
                             "cycle_basis": synthetic_basis,
                         }
                     ]
@@ -476,7 +476,7 @@ class CliErgonomicsTests(ArchitectureBaselineCase):
         )
         self.assertEqual(len(gc_res["findings"]), 1)
         self.assertEqual(gc_res["findings"][0]["file"], "scripts/check.js")
-        self.assertEqual(gc_res["findings"][0]["severity"], "info")
+        self.assertNotIn("severity", gc_res["findings"][0])
 
         async_res = analyze_async_waterfall(
             {
@@ -565,11 +565,19 @@ class CliErgonomicsTests(ArchitectureBaselineCase):
             "}\n"
         )
         async_res = analyze_async_waterfall({"file_map": {"src/stream.ts": stream_and_turn_ts}})
-        high_async = [f for f in async_res["findings"] if f["severity"] == "high"]
+        high_async = [
+            f for f in async_res["findings"]
+            if f["type"] in ("await_in_loop", "sync_io")
+            and not f.get("bounded_retry_guard")
+            and not f.get("execution_context")
+        ]
         self.assertEqual(high_async, [])
 
         gc_res = analyze_gc_pressure({"file_map": {"src/stream.ts": stream_and_turn_ts}})
-        high_gc = [f for f in gc_res["findings"] if f["severity"] == "high"]
+        high_gc = [
+            f for f in gc_res["findings"]
+            if f["type"] == "json_in_loop" and not f.get("execution_context")
+        ]
         self.assertEqual(high_gc, [])
 
     def test_calibration_ux_v12_perf_opt_in_default_structural_check(self) -> None:
@@ -656,14 +664,14 @@ class CliErgonomicsTests(ArchitectureBaselineCase):
             "findings": [
                 {
                     "analyzer": "hott.sheaf",
-                    "severity": "high",
+                    "attention": {"level": "strong", "reasons": ["fixture"]},
                     "type": "circular_boundary",
                     "observation": "Circular dependency across 2 boundaries: src/a -> src/b -> src/a",
                     "cycle": ["src/a", "src/b", "src/a"],
                 },
                 {
                     "analyzer": "hott.sheaf",
-                    "severity": "high",
+                    "attention": {"level": "strong", "reasons": ["fixture"]},
                     "type": "boundary_violation",
                     "observation": "Import bypasses barrel of 'src/b'.",
                     "file": "src/a/caller.ts",

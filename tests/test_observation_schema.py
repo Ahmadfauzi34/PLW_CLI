@@ -44,8 +44,11 @@ class ObservationSchemaTests(unittest.TestCase):
         out = enrich_findings("topo.orphan", _result([orphan], "topo.orphan"), {})
         enriched = out["findings"][0]
         for key, value in orphan.items():
+            if key == "severity":
+                continue
             self.assertEqual(enriched[key], value)
-        # Low legacy severity, notable attention: not a rename.
+        # Stage 4: legacy severity never reaches the surface.
+        self.assertNotIn("severity", enriched)
         self.assertEqual(
             enriched["attention"],
             {"level": "notable", "reasons": ["fan_in_zero_not_entrypoint"]},
@@ -62,8 +65,8 @@ class ObservationSchemaTests(unittest.TestCase):
             ({"type": "high_influence_without_test_path", "severity": "medium",
               "fan_in": 2, "reasons": ["high_fan_in"]}, "notable"),
             ({"type": "entrypoint", "severity": "info"}, "none"),
-            ({"type": "diamond_dependency", "severity": "info"}, "none"),
-            ({"type": "diamond_dependency", "severity": "medium"}, "notable"),
+            ({"type": "diamond_dependency", "mutable_convergence": False}, "none"),
+            ({"type": "diamond_dependency", "mutable_convergence": True}, "notable"),
         ]
         for finding, level in cases:
             out = enrich_findings("topo.circular", _result([finding]), {})
@@ -72,8 +75,8 @@ class ObservationSchemaTests(unittest.TestCase):
             self.assertNotIn(
                 "legacy_severity", " ".join(items[0]["attention"]["reasons"])
             )
-        self.assertEqual(attention_level({"severity": "high"}), "strong")
-        self.assertEqual(attention_level({"severity": "low"}), "none")
+        # No severity fallback: unenriched items claim no attention.
+        self.assertEqual(attention_level({"severity": "high"}), "none")
 
     def test_observation_id_stable_without_severity(self):
         base = {"type": "unreferenced_file", "file": "a.py", "severity": "low"}
@@ -120,7 +123,7 @@ class ObservationSchemaTests(unittest.TestCase):
 
         corr = [
             {
-                "type": "entrypoint_high_risk",
+                "type": "entrypoint_hub",
                 "severity": "high",
                 "file": "a.py",
                 "fan_in": 4,
@@ -160,7 +163,7 @@ class ObservationSchemaTests(unittest.TestCase):
         }
         storeable = filter_findings_for_memory(enriched, [])
         self.assertEqual(len(storeable), 1)
-        self.assertEqual(storeable[0]["category"], "high_severity_finding")
+        self.assertEqual(storeable[0]["category"], "strong_or_cycle_observation")
         self.assertEqual(storeable[0]["attention"], "notable")
 
 

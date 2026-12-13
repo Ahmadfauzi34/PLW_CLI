@@ -85,7 +85,7 @@ class AgentPipelineAndMemoryTests(ArchitectureBaselineCase):
                         "findings": [
                             {
                                 "type": "independent_cycles",
-                                "severity": "medium",
+                                "attention": {"level": "notable", "reasons": ["fixture"]},
                                 "cycle_basis": [
                                     {
                                         "basis_index": 1,
@@ -239,7 +239,12 @@ class AgentPipelineAndMemoryTests(ArchitectureBaselineCase):
                 "node_metadata": {"src/my.spec.ts": {"is_test": True}},
             }
         )
-        high_async = [f for f in async_res["findings"] if f["severity"] == "high"]
+        high_async = [
+            f for f in async_res["findings"]
+            if f["type"] in ("await_in_loop", "sync_io")
+            and not f.get("bounded_retry_guard")
+            and not f.get("execution_context")
+        ]
         self.assertEqual(high_async, [])
 
         topo_reach = analyze_test_reachability(
@@ -332,7 +337,7 @@ class AgentPipelineAndMemoryTests(ArchitectureBaselineCase):
             }
         )
         self.assertEqual(len(gc_res["findings"]), 1)
-        self.assertEqual(gc_res["findings"][0]["severity"], "info")
+        self.assertNotIn("severity", gc_res["findings"][0])
 
     def test_calibration_ux_v11_cross_language_drift_guards(self) -> None:
         from codebase.hott_analyzers import analyze_homotopy, analyze_sheaf
