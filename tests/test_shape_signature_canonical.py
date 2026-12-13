@@ -230,6 +230,42 @@ class ObservationIdCanonicalizationTests(unittest.TestCase):
             observation_id("hott.isomorphism", self._iso(["name", "id"])),
         )
 
+    def test_mixed_type_signature_coerces_and_shares_id(self):
+        # [1, "id"] crashed the old fallback (sorted() re-raised the
+        # mixed-type TypeError). Coercion matches the grouping and
+        # correlation boundaries: 1 and "1" are one identity.
+        self.assertEqual(
+            observation_id("hott.isomorphism", self._iso([1, "id"])),
+            observation_id("hott.isomorphism", self._iso(["id", "1"])),
+        )
+
+    def test_unhashable_duplicate_signature_shares_deduped_id(self):
+        self.assertEqual(
+            observation_id(
+                "hott.isomorphism",
+                self._iso([["id"], ["id"], ["name"]]),
+            ),
+            observation_id(
+                "hott.isomorphism", self._iso([["name"], ["id"]])
+            ),
+        )
+
+    def test_dict_valued_prop_is_not_supported_identity(self):
+        # Contract limit, declared: props are property names. A
+        # dict-valued foreign prop coerces via str(), whose repr is
+        # insertion-order sensitive, so permuted dicts do not share
+        # an id. Locked so the limit is a decision, not a surprise.
+        self.assertNotEqual(
+            observation_id(
+                "hott.isomorphism",
+                self._iso([{"a": 1, "b": 2}, "id"]),
+            ),
+            observation_id(
+                "hott.isomorphism",
+                self._iso([{"b": 2, "a": 1}, "id"]),
+            ),
+        )
+
     def test_normal_path_ids_do_not_move(self):
         # Ids computed from the pre-fix code: sorted-unique signature
         # and a type without the new fields hash identically.

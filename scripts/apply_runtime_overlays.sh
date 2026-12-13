@@ -182,7 +182,7 @@ python3 -m py_compile core/observation_schema.py core/cli/calibration_cmds.py
 apply_reviewable_overlay "shape_signature_canonical_v1"
 grep -Fq "tuple(sorted(set(props)))" codebase/hott_analyzers.py
 grep -Fq "tuple(sorted({str(p) for p in props}))" core/kernel/inspection.py
-grep -Fq "sorted(set(value))" core/observation_schema.py
+grep -Fq "sorted({str(prop) for prop in value})" core/observation_schema.py
 python3 -m py_compile codebase/hott_analyzers.py core/kernel/inspection.py core/observation_schema.py
 python3 -m py_compile core/observation_schema.py core/project_calibration.py core/shared_graph.py core/analyzer_registry.py core/adaptive_work.py core/synthesizer.py core/kernel/inspection.py core/kernel/memory_ops.py core/kernel/work_policy.py core/cli/analysis_cmds.py core/cli/help_text.py codebase/topology_analyzers.py codebase/hott_analyzers.py codebase/performance_analyzers.py bridge/xanalyze.py bridge/xsteer.py hott_kernel.py
 

@@ -68,7 +68,7 @@
              })
 --- a/core/observation_schema.py
 +++ b/core/observation_schema.py
-@@ -253,7 +253,22 @@
+@@ -253,7 +253,29 @@
      ):
          value = finding.get(key)
          if value not in (None, "", []):
@@ -81,10 +81,17 @@
 +                # Only this key: other lists (cycle, files) may carry
 +                # meaningful order/duplicates. Sorted-unique input
 +                # (the normal path) hashes identically to before.
-+                try:
-+                    subject[key] = sorted(set(value))
-+                except TypeError:
-+                    subject[key] = sorted(value)
++                # Coercion policy matches the other two consumer
++                # boundaries (isomorphism grouping, correlation
++                # bucket): props are property names (strings), and a
++                # foreign non-string prop is coerced via str() before
++                # dedup/sort, so mixed-type ([1, "id"]) and
++                # unhashable ([["id"], ["id"]]) signatures neither
++                # crash nor split identity. Contract limit: str() of
++                # a dict-valued prop is insertion-order sensitive, so
++                # dict props are not a supported identity — only
++                # property names are.
++                subject[key] = sorted({str(prop) for prop in value})
 +            else:
 +                subject[key] = (
 +                    sorted(value) if isinstance(value, list) else value
