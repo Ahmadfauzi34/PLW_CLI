@@ -179,9 +179,14 @@ grep -Fq "isomorphic_shape_across_boundaries" core/observation_schema.py
 grep -Fq '"shape_signature", "boundary_a", "boundary_b"' core/observation_schema.py
 grep -Fq "Policy rules are removed by id" core/cli/calibration_cmds.py
 python3 -m py_compile core/observation_schema.py core/cli/calibration_cmds.py
+apply_reviewable_overlay "shape_signature_canonical_v1"
+grep -Fq "tuple(sorted(set(props)))" codebase/hott_analyzers.py
+grep -Fq "tuple(sorted({str(p) for p in props}))" core/kernel/inspection.py
+grep -Fq "sorted({str(prop) for prop in value})" core/observation_schema.py
+python3 -m py_compile codebase/hott_analyzers.py core/kernel/inspection.py core/observation_schema.py
 python3 -m py_compile core/observation_schema.py core/project_calibration.py core/shared_graph.py core/analyzer_registry.py core/adaptive_work.py core/synthesizer.py core/kernel/inspection.py core/kernel/memory_ops.py core/kernel/work_policy.py core/cli/analysis_cmds.py core/cli/help_text.py codebase/topology_analyzers.py codebase/hott_analyzers.py codebase/performance_analyzers.py bridge/xanalyze.py bridge/xsteer.py hott_kernel.py
 
-echo "RUNTIME_OVERLAYS_APPLIED: 19 (plw_cli_modular_v1, engine_pin_v16, solid_architecture_v3, engine_state_v8, engine_pin_v17, calibration_py_topo_v1, kotlin_extension_attribution_v1, calibration_rust_kt_topo_v1, project_calibration_v1, project_calibration_v2, project_calibration_v3, calibration_signal_kt_rs_v1, neutral_presentation_v1, observation_schema_v1, kotlin_variant_twin_v1, observation_surface_v1, policy_severity_removal_v1, review_fixes_v1, observation_id_collision_v1 on baked capsule v0.2.41)"
+echo "RUNTIME_OVERLAYS_APPLIED: 20 (plw_cli_modular_v1, engine_pin_v16, solid_architecture_v3, engine_state_v8, engine_pin_v17, calibration_py_topo_v1, kotlin_extension_attribution_v1, calibration_rust_kt_topo_v1, project_calibration_v1, project_calibration_v2, project_calibration_v3, calibration_signal_kt_rs_v1, neutral_presentation_v1, observation_schema_v1, kotlin_variant_twin_v1, observation_surface_v1, policy_severity_removal_v1, review_fixes_v1, observation_id_collision_v1, shape_signature_canonical_v1 on baked capsule v0.2.41)"
 
 # Post-unpack invariant checks on the baked runtime baseline
 grep -Fq 'plw-portable-agent-v1' core/portable_agent.py
