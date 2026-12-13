@@ -14,23 +14,21 @@ Current supported release target:
 
 ## Build source model
 
-The repository currently builds runtime source in two verified stages:
+The repository builds directly from the tracked runtime source:
 
 ```text
-digest-pinned base runtime capsule
+tracked runtime source (core/, codebase/, ..., plw_cli.py)
     ↓
-digest-pinned runtime overlays
-    ↓
-current runtime source
-    ↓
-source/binary safety gates
+operation-plan preflight + source/binary safety gates
     ↓
 one-file executable
 ```
 
-This transport model keeps updates reproducible while the runtime source is being normalized into a cleaner long-term Git layout.
+(Until capsule refactor stage 2, 2026-12-14, the source was
+reconstructed from a digest-pinned capsule plus overlay patches;
+provenance is archived in docs/capsule-provenance.md.)
 
-The released executable does not require the capsule or overlay files.
+The released executable does not require the source tree beside it.
 
 ## Binary-safety invariants
 
@@ -63,9 +61,7 @@ A release is accepted only when CI proves the built executable can operate from 
 
 Required gates include:
 
-- verified capsule digest;
-- verified overlay digest and dry-run;
-- portable capsule extraction without archive-owner `chown`;
+- operation-plan preflight on the tracked source;
 - binary-safety source guard;
 - standalone topology/impact;
 - standalone `plw simplify` on TS/TSX/JS/JSX;

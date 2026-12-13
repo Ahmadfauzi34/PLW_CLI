@@ -10,7 +10,7 @@ chmod +x plw-linux-x86_64
 ./plw-linux-x86_64 agent orient /path/to/repo --task "<task>" --json
 ```
 
-No Python environment, PLW source checkout, runtime capsule, overlay directory, or neighboring skill directory is required by the released executable.
+No Python environment, PLW source checkout, or neighboring skill directory is required by the released executable.
 
 ## Embedded contract
 

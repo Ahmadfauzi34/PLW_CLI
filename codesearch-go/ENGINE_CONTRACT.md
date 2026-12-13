@@ -63,7 +63,7 @@ worse than none, because the adapter trusts it.
    reproducible `build.sh` output (same source + toolchain =
    byte-identical) and the v0.2.5 release asset. What the pin does
    NOT prove: that the pinned source is good — trust in the source
-   still comes from review + CI, the same as the capsule pin.
+   still comes from review + CI.
 8. **Query envelope (JSON).** Search: `{"queries": [...]}` in
    batch, `{"total","shown","hits":[...]}` single. Callers:
    `{"query","batch","total","calls":[{"path","line","caller",
@@ -251,7 +251,7 @@ older).
    too: rebuild, take the sha256, and add the pin to
    `PINNED_ENGINE_DIGESTS` in the same commit (the CI pin check
    fails the build otherwise).
-4. Push together: engine source + adapter overlay in the same
+4. Push together: engine source + adapter change in the same
    commit, so main never holds a mismatched pair.
 5. The CI script `scripts/check_engine_contract.sh` fails the
    build whenever the engine's `schemaV` and the adapter's

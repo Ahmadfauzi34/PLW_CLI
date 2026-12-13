@@ -14,8 +14,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Unpack verified runtime source
-        run: bash scripts/unpack_runtime_source.sh
       - name: Export exact planning source
         run: |
           mkdir -p artifacts/operation-plan/core artifacts/operation-plan/skills

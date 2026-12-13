@@ -26,14 +26,14 @@ A new simplification rule should provide:
 
 A candidate is not permission to edit source automatically.
 
-## Runtime overlays
+## Runtime source changes
 
-While the repository uses the capsule/overlay bootstrap:
-
-- overlays must be digest-pinned;
-- patch application must dry-run successfully;
-- overlays must apply to the verified base capsule only;
-- every runtime overlay must have binary-level smoke coverage.
+The runtime source is ordinary tracked source (`core/`, `codebase/`,
+`fullstack/`, `memory/`, `ui/`, `bridge/`, `context/`, `skills/`,
+`plw_cli.py`): edit it directly, with tests, in a normal commit. CI
+builds and smokes the binary from that source. Engine pin changes
+(`PINNED_ENGINE_DIGESTS` in `core/codesearch_engine.py`) land in the
+same commit as the engine change they pin.
 
 ## Pull requests
 
