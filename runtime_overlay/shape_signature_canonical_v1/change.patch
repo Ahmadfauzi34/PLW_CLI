@@ -1,0 +1,94 @@
+--- a/codebase/hott_analyzers.py
++++ b/codebase/hott_analyzers.py
+@@ -218,7 +218,13 @@
+     """
+     type_shapes = shared_graph.get("type_shapes", {})
+ 
+-    # Kelompokkan type per signature (property list terurut identik)
++    # Kelompokkan type per signature. Props adalah himpunan, jadi
++    # urutan/duplikat tidak bermakna: kunci dikanonikalisasi di sini
++    # (sort+dedup) agar grouping tidak bergantung pada janji pemanggil
++    # bahwa props sudah terurut — produsen hulu memang menerbitkan
++    # sorted(props), tapi input tak terurut tidak boleh membuat
++    # isomorfisme hilang. shape_signature terbit dari kunci ini,
++    # jadi representasinya selalu kanonis.
+     by_signature: Dict[Tuple[str, ...], List[Dict[str, str]]] = {}
+     total_shapes = 0
+     for file_path, shapes in sorted(type_shapes.items()):
+@@ -226,7 +232,21 @@
+             total_shapes += 1
+             if not props:
+                 continue
+-            by_signature.setdefault(tuple(props), []).append({
++            # Props are property names (strings). A foreign graph may
++            # carry unhashable or mixed-type props, where set()/sorted()
++            # raise TypeError — and the old tuple(props) key is itself
++            # unhashable then, so it cannot be the fallback. Coerce via
++            # str() instead, the same deliberate coercion the
++            # correlation cache boundary applies, so grouping stays
++            # deterministic instead of crashing. Normal string props
++            # never take the fallback.
++            try:
++                signature = tuple(sorted(set(props)))
++                if not all(isinstance(p, str) for p in signature):
++                    raise TypeError("non-string prop")
++            except TypeError:
++                signature = tuple(sorted({str(p) for p in props}))
++            by_signature.setdefault(signature, []).append({
+                 "name": type_name,
+                 "file": file_path,
+             })
+--- a/core/kernel/inspection.py
++++ b/core/kernel/inspection.py
+@@ -939,9 +939,23 @@
+             props = entry.get("shape_signature") or entry.get("properties")
+             if not isinstance(props, list):
+                 props = (entry.get("space_a") or {}).get("properties") or []
+-            key = tuple(str(p) for p in props)
++            # Canonicalize at this cache boundary: props are a set, so
++            # order/duplicates carry no meaning. Without sort+dedup an
++            # aggregated entry (sorted) and a legacy entry (reversed)
++            # for the same shape land in two buckets, correlations go
++            # missing, and the published shape_signature depends on
++            # which entry arrived first. Properties publish from the
++            # canonical key, never from first-seen order. The str()
++            # coercion is deliberate at this cache boundary: props are
++            # property names (strings), and a legacy/foreign entry
++            # carrying a non-string prop (e.g. 1) should merge with
++            # its string form ("1") rather than crash the bucket key
++            # or split the shape; rejecting it would silently drop
++            # the correlation. Same coercion as the grouping
++            # fallback in analyze_isomorphism.
++            key = tuple(sorted({str(p) for p in props}))
+             bucket = signatures.setdefault(key, {
+-                "properties": list(props),
++                "properties": list(key),
+                 "members": {},
+                 "confidence": 0.0,
+             })
+--- a/core/observation_schema.py
++++ b/core/observation_schema.py
+@@ -253,7 +253,22 @@
+     ):
+         value = finding.get(key)
+         if value not in (None, "", []):
+-            subject[key] = sorted(value) if isinstance(value, list) else value
++            if key == "shape_signature" and isinstance(value, list):
++                # Props are a set: order and duplicates carry no
++                # meaning, so the subject dedups as well as sorts —
++                # a foreign entry with ["id", "id", "name"] is the
++                # same shape as ["id", "name"] and must share its id.
++                # Only this key: other lists (cycle, files) may carry
++                # meaningful order/duplicates. Sorted-unique input
++                # (the normal path) hashes identically to before.
++                try:
++                    subject[key] = sorted(set(value))
++                except TypeError:
++                    subject[key] = sorted(value)
++            else:
++                subject[key] = (
++                    sorted(value) if isinstance(value, list) else value
++                )
+     payload = {
+         "analyzer": analyzer_name,
+         "type": str(finding.get("type", "unknown")),
