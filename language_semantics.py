@@ -425,6 +425,22 @@ def is_python_type_checking_guard(test: ast.AST) -> bool:
 _is_python_type_checking_guard = is_python_type_checking_guard
 
 
+def python_parse_failed(content: str) -> bool:
+    """True when the Python AST frontend cannot parse *content*.
+
+    ``parse_python_imports`` swallows SyntaxError into an empty import
+    list, so without this probe a broken .py file reads exactly like a
+    file with no imports. Coverage accounting uses it to count
+    parse_failed honestly; other languages use heuristic regex
+    extraction, which has no equivalent failure signal.
+    """
+    try:
+        ast.parse(content)
+    except (SyntaxError, ValueError):
+        return True
+    return False
+
+
 def parse_python_imports(content: str) -> List[Dict[str, Any]]:
     """Parse Python imports using the stdlib AST without executing the file."""
     try:
@@ -2326,6 +2342,7 @@ __all__ = [
     "normalize_path",
     "package_json_entrypoints",
     "parse_python_imports",
+    "python_parse_failed",
     "pick_preferred_entrypoint",
     "kotlin_aidl_fqns",
     "kotlin_is_generated_import",

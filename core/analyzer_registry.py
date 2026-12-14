@@ -81,7 +81,9 @@ except ImportError:
 
 
 ANALYZER_REGISTRY: Dict[str, Dict[str, Any]] = {}
-ANALYZER_ENGINE_SCHEMA_VERSION = "analyzer-engine-v1"
+# v2: suppressed entries carry rule_type (coverage manifest); bump
+# invalidates analyzer caches written without it.
+ANALYZER_ENGINE_SCHEMA_VERSION = "analyzer-engine-v2"
 
 
 def register_analyzer(name: str, fn: Any, description: str, category: str, available: bool = True) -> None:

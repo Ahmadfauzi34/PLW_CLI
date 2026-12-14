@@ -974,11 +974,21 @@ def kernel_cache(action: str, scan_root: str = ".") -> Dict[str, Any]:
     }
 
 
-def _analysis_status(total_files: int, analyzers_failed: int = 0) -> Dict[str, Any]:
-    """Describe whether a supported TS/JS analysis domain was discovered."""
-    if total_files <= 0:
+def _analysis_status(
+    total_files: int,
+    analyzers_failed: int = 0,
+    files_failed: int = 0,
+) -> Dict[str, Any]:
+    """Describe whether a supported TS/JS analysis domain was discovered.
+
+    Behavior change (coverage manifest): files that were discovered
+    but failed to read/parse make the status ``partial`` even when
+    every analyzer succeeded — ``complete`` must not cover files the
+    analysis never actually saw.
+    """
+    if total_files <= 0 and files_failed <= 0:
         state = "empty"
-    elif analyzers_failed > 0:
+    elif analyzers_failed > 0 or files_failed > 0:
         state = "partial"
     else:
         state = "complete"

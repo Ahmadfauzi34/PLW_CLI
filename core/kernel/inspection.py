@@ -158,6 +158,99 @@ _CHECK_COMPACT_FINDINGS_LIMIT = 10
 _CHECK_LIMIT_AUTO = object()
 
 
+_SUPPRESSIONS_APPLIED_LIMIT = 100
+
+
+def _coverage_summary(
+    graph: Dict[str, Any],
+    analyzer_output: Dict[str, Any],
+    requested_analyzers: Optional[List[str]],
+) -> Dict[str, Any]:
+    """Coverage block for unified_summary: file accounting from the
+    graph build plus analyzer/suppression surfaces for this run.
+
+    ``analyzers_not_run`` is registry − run − failed with a reason
+    per analyzer; a requested name the registry does not know is
+    listed as ``unknown_analyzer`` (it also appears in
+    ``analyzer_errors``) instead of vanishing. ``suppressions_applied``
+    is always present, capped with declared count/total (full total),
+    ``items_returned`` (items actually carried), and truncated flag.
+    """
+    coverage = dict(graph.get("coverage") or {})
+    if not coverage:
+        total = int((graph.get("summary") or {}).get("total_files", 0) or 0)
+        coverage = {
+            "definition": (
+                "graph supplied without coverage accounting; counts "
+                "derived from total_files only, excluded/failed unknown"
+            ),
+            "accounting_available": False,
+            "files_discovered": total,
+            "files_analyzed": total,
+            "files_excluded": 0,
+            "files_failed": 0,
+            "excluded_by_reason": {},
+            "failed_by_reason": {},
+            "unsupported_extension": {"count": None, "examples": []},
+        }
+
+    results = analyzer_output.get("results", {}) or {}
+    errors = analyzer_output.get("errors", {}) or {}
+    try:
+        from core.analyzer_registry import ANALYZER_REGISTRY, get_available_analyzers
+
+        registry = list(get_available_analyzers())
+        categories = {
+            name: (ANALYZER_REGISTRY.get(name) or {}).get("category")
+            for name in registry
+        }
+    except Exception:
+        registry = []
+        categories = {}
+    not_run: List[Dict[str, Any]] = []
+    for name in registry:
+        if name in results or name in errors:
+            continue
+        reason = (
+            "not_requested_opt_in"
+            if categories.get(name) == "performance"
+            else "not_requested"
+        )
+        not_run.append({"analyzer": name, "reason": reason})
+    for name in requested_analyzers or []:
+        if name not in registry:
+            not_run.append({"analyzer": name, "reason": "unknown_analyzer"})
+    not_run.sort(key=lambda item: item["analyzer"])
+    coverage["analyzers_not_run"] = not_run
+
+    applied: List[Dict[str, Any]] = []
+    for result in results.values():
+        if not isinstance(result, dict):
+            continue
+        for entry in (result.get("summary") or {}).get("calibrated_suppressed") or []:
+            if not isinstance(entry, dict):
+                continue
+            applied.append({
+                "analyzer": entry.get("analyzer"),
+                "rule_type": entry.get("rule_type"),
+                "file_pattern": entry.get("file_pattern"),
+                "type": entry.get("type"),
+                "file": entry.get("target"),
+            })
+    applied.sort(key=lambda e: (str(e["analyzer"]), str(e["file"]), str(e["type"])))
+    returned = applied[:_SUPPRESSIONS_APPLIED_LIMIT]
+    # count/total are the full applied total; items_returned is how
+    # many items this envelope actually carries after the cap.
+    coverage["suppressions_applied"] = {
+        "count": len(applied),
+        "total": len(applied),
+        "items_returned": len(returned),
+        "truncated": len(applied) > _SUPPRESSIONS_APPLIED_LIMIT,
+        "items": returned,
+    }
+    return coverage
+
+
 def kernel_analyze(
     scan_root: str = ".",
     analyzer_names: Optional[List[str]] = None,
@@ -212,6 +305,7 @@ def kernel_analyze(
         analyzer_output = {"results": {}, "errors": {}, "analyzers_run": 0}
 
     # Step 3: Build unified summary
+    coverage = _coverage_summary(shared_graph, analyzer_output, analyzer_names)
     unified_summary = {
         "total_files": shared_graph["summary"]["total_files"],
         "total_edges": shared_graph["summary"]["total_edges"],
@@ -227,9 +321,11 @@ def kernel_analyze(
         "analyzers_run": analyzer_output.get("analyzers_run", 0),
         "analyzers_failed": analyzer_output.get("analyzers_failed", 0),
         "analyzer_errors": analyzer_output.get("errors", {}),
+        "coverage": coverage,
         **_analysis_status(
             shared_graph["summary"]["total_files"],
             analyzer_output.get("analyzers_failed", 0),
+            int(coverage.get("files_failed", 0) or 0),
         ),
     }
     cal_graph = shared_graph.get("calibration")
@@ -1157,6 +1253,7 @@ def kernel_synthesize(
     )
 
     # Step 5: Unified summary
+    coverage = _coverage_summary(graph, analyzer_output, analyzer_names)
     unified_summary = {
         "total_files": total_files,
         "total_edges": graph.get("summary", {}).get("total_edges", 0),
@@ -1170,9 +1267,11 @@ def kernel_synthesize(
         "analyzers_run": analyzer_output.get("analyzers_run", 0),
         "analyzers_failed": analyzer_output.get("analyzers_failed", 0),
         "analyzer_errors": analyzer_output.get("errors", {}),
+        "coverage": coverage,
         **_analysis_status(
             total_files,
             analyzer_output.get("analyzers_failed", 0),
+            int(coverage.get("files_failed", 0) or 0),
         ),
     }
 
