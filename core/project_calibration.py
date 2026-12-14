@@ -879,6 +879,7 @@ def apply_finding_suppressions(
                 "type": finding.get("type"),
                 "target": target_label,
                 "file_pattern": matched_rule["file_pattern"],
+                "rule_type": matched_rule.get("rule_type"),
                 "reason": matched_rule["reason"],
             })
 

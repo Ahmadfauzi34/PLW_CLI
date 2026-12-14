@@ -34,6 +34,7 @@ try:
         parse_imports_with_nature,
         build_shared_graph,
         discover_source_files,
+        discover_source_files_with_coverage,
         graph_content_signature,
     )
 except ImportError:
@@ -46,6 +47,7 @@ except ImportError:
         parse_imports_with_nature,
         build_shared_graph,
         discover_source_files,
+        discover_source_files_with_coverage,
         graph_content_signature,
     )
 
@@ -386,11 +388,17 @@ def build_cached_shared_graph(
         graph["cache"] = metrics
         return graph
 
-    raw_discovered = discover_source_files(scan_root, ignored, include_tool_source=include_tool_source)
+    raw_discovered, coverage_accounting = discover_source_files_with_coverage(
+        scan_root, ignored, include_tool_source=include_tool_source
+    )
     all_discovered_paths = list(raw_discovered.keys())
     if cal_config and cal_config.get("exclude_paths"):
-        kept_paths, _excluded_paths = _filter_excluded_paths(all_discovered_paths, scan_root, cal_config)
+        kept_paths, excluded_paths = _filter_excluded_paths(all_discovered_paths, scan_root, cal_config)
         discovered = {p: raw_discovered[p] for p in kept_paths}
+        if excluded_paths:
+            coverage_accounting["excluded"].setdefault(
+                "calibration_exclude_paths", []
+            ).extend(excluded_paths)
     else:
         discovered = raw_discovered
     cached_payload, load_error = _load_cache(cache_path, identity)
@@ -453,12 +461,19 @@ def build_cached_shared_graph(
         path: {"content": record["content"], "imports": record["imports"]}
         for path, record in records.items()
     }
+    if metrics["read_failures"]:
+        # Read-failed files are never cached, so every run re-attempts
+        # and re-reports them: coverage is identical on cache hit.
+        coverage_accounting["failed"].setdefault("read_failed", []).extend(
+            metrics["read_failures"]
+        )
     graph = build_shared_graph(
         scan_root,
         ignore_dirs=ignored,
         _file_snapshot=snapshot,
         include_tool_source=include_tool_source,
         _calibration_discovered_paths=all_discovered_paths if cal_config else None,
+        _coverage_accounting=coverage_accounting,
     )
     signature = graph_content_signature(graph)
     metrics["graph_content_signature"] = signature

@@ -42,6 +42,7 @@ from language_semantics import (
     classify_js_import_nature as classify_import_nature,
     has_cli_shebang as _has_cli_shebang,
     is_kotlin_test_resource_path as _is_kotlin_test_resource_path,
+    is_declaration_file as _is_declaration_file,
     is_source_file as _is_source_file,
     is_tool_config_file as _is_tool_config_file,
     kotlin_aidl_fqns as _kotlin_aidl_fqns,
@@ -64,6 +65,7 @@ from language_semantics import (
     package_json_entrypoints as _package_json_entrypoints,
     parse_kotlin_imports as _parse_kotlin_imports,
     parse_python_imports,
+    python_parse_failed as _python_parse_failed,
     parse_rust_imports as _parse_rust_imports,
     pick_preferred_entrypoint as _pick_preferred_entrypoint,
     python_module_candidates,
@@ -81,6 +83,7 @@ from language_semantics import (
     _rust_strip_comments_and_strings,
     rust_strip_cfg_test_and_imports as _rust_strip_cfg_test_and_imports,
     rust_top_level_names as _rust_top_level_names,
+    source_extensions as _source_extensions,
     source_language,
     source_path_allowed,
     strip_js_comments as _strip_comments,
@@ -354,7 +357,10 @@ def graph_content_signature(shared_graph: Dict[str, Any]) -> str:
     """Hash the stable semantic graph, excluding timestamp and cache metrics."""
     semantic_graph = {}
     for key, value in shared_graph.items():
-        if key in ("scan_timestamp", "cache"):
+        # Coverage is accounting about the scan, not semantic graph
+        # content: adding a README (unsupported extension) must not
+        # invalidate analyzer evidence for unchanged source.
+        if key in ("scan_timestamp", "cache", "coverage"):
             continue
         if isinstance(value, dict):
             semantic_graph[key] = {
@@ -747,14 +753,33 @@ def _detect_boundaries(
     return boundaries, file_to_boundary
 
 
-def discover_source_files(
+_COVERAGE_EXAMPLE_LIMIT = 10
+
+
+def discover_source_files_with_coverage(
     scan_root: str = ".",
     ignore_dirs: Optional[Set[str]] = None,
     include_tool_source: bool = False,
-) -> Dict[str, Dict[str, int]]:
-    """Discover supported source files and cheap stat fingerprints once."""
+) -> Tuple[Dict[str, Dict[str, int]], Dict[str, Any]]:
+    """Discover supported source files, accounting for every candidate.
+
+    A *candidate* (the ``files_discovered`` definition) is a file
+    outside ignored and dot-prefixed directories whose name ends with
+    a supported source extension. Candidates that do not enter the
+    graph are accounted as excluded (declaration file, tool-source
+    boundary) or failed (stat failure) instead of vanishing. Files
+    with unsupported extensions are outside the candidate definition
+    and counted separately, so "no findings" never silently means
+    "never looked".
+    """
     ignored = set(DEFAULT_IGNORE_DIRS if ignore_dirs is None else ignore_dirs)
+    extensions = _source_extensions(include_python=include_tool_source)
     discovered: Dict[str, Dict[str, int]] = {}
+    excluded: Dict[str, List[str]] = {}
+    failed: Dict[str, List[str]] = {}
+    unsupported_count = 0
+    unsupported_examples: List[str] = []
+    candidates = 0
     for root, dirs, files in os.walk(scan_root):
         dirs[:] = sorted(
             [
@@ -764,21 +789,53 @@ def discover_source_files(
             ]
         )
         for filename in sorted(files):
-            if not _is_source_file(filename, include_python=include_tool_source):
-                continue
             full_path = _normalize_path(os.path.join(root, filename))
+            if not filename.endswith(extensions):
+                unsupported_count += 1
+                if len(unsupported_examples) < _COVERAGE_EXAMPLE_LIMIT:
+                    unsupported_examples.append(full_path)
+                continue
+            candidates += 1
+            if _is_declaration_file(filename):
+                excluded.setdefault("declaration_file", []).append(full_path)
+                continue
+            if not _is_source_file(filename, include_python=include_tool_source):
+                excluded.setdefault("unsupported_extension", []).append(full_path)
+                continue
             if not source_path_allowed(full_path, include_tool_source=include_tool_source, scan_root=scan_root):
+                excluded.setdefault("tool_source_boundary", []).append(full_path)
                 continue
             try:
                 stat = os.stat(full_path)
             except OSError:
+                failed.setdefault("stat_failed", []).append(full_path)
                 continue
             discovered[full_path] = {
                 "size": int(stat.st_size),
                 "mtime_ns": int(stat.st_mtime_ns),
                 "ctime_ns": int(stat.st_ctime_ns),
             }
-    return dict(sorted(discovered.items()))
+    accounting: Dict[str, Any] = {
+        "candidate_files": candidates,
+        "excluded": excluded,
+        "failed": failed,
+        "unsupported_extension_count": unsupported_count,
+        "unsupported_extension_examples": unsupported_examples,
+        "ignore_dirs": sorted(ignored),
+    }
+    return dict(sorted(discovered.items())), accounting
+
+
+def discover_source_files(
+    scan_root: str = ".",
+    ignore_dirs: Optional[Set[str]] = None,
+    include_tool_source: bool = False,
+) -> Dict[str, Dict[str, int]]:
+    """Discover supported source files and cheap stat fingerprints once."""
+    discovered, _accounting = discover_source_files_with_coverage(
+        scan_root, ignore_dirs, include_tool_source=include_tool_source
+    )
+    return discovered
 
 
 def _rust_manifest_info_for_file(
@@ -907,36 +964,61 @@ def _collect_corpus_sources(
     ignore_dirs: Set[str],
     _file_snapshot: Optional[Dict[str, Dict[str, Any]]],
     include_tool_source: bool,
-) -> Tuple[List[str], Dict[str, str], Dict[str, List[Dict[str, Any]]]]:
-    """PASS 1: Filesystem discovery (or snapshot load) + file reading + import parsing."""
+) -> Tuple[List[str], Dict[str, str], Dict[str, List[Dict[str, Any]]], Dict[str, Any]]:
+    """PASS 1: Filesystem discovery (or snapshot load) + file reading + import parsing.
+
+    The fourth return value is coverage facts: discovery accounting
+    (filesystem path only; the snapshot path's caller supplies it),
+    read failures, invalid snapshot records, tool-boundary exclusions
+    inside a snapshot, and Python parse failures. Parse failure is
+    only detectable for Python (AST frontend); other languages use
+    heuristic regex extraction with no failure signal — that boundary
+    is declared in the coverage block, not hidden.
+    """
     all_files: List[str] = []
     file_map: Dict[str, str] = {}
     file_imports: Dict[str, List[Dict[str, Any]]] = {}
+    facts: Dict[str, Any] = {
+        "accounting": None,
+        "read_failed": [],
+        "parse_failed": [],
+        "excluded": {},
+        "failed": {},
+    }
 
     if _file_snapshot is None:
-        for full_path in discover_source_files(
+        discovered, accounting = discover_source_files_with_coverage(
             scan_root, ignore_dirs, include_tool_source=include_tool_source
-        ):
+        )
+        facts["accounting"] = accounting
+        for full_path in discovered:
             content = _read_file(full_path)
             if content is None:
+                facts["read_failed"].append(full_path)
                 continue
             all_files.append(full_path)
             file_map[full_path] = content
+            if full_path.endswith(".py") and _python_parse_failed(content):
+                facts["parse_failed"].append(full_path)
             file_imports[full_path] = parse_imports_with_nature(content, full_path)
-        return all_files, file_map, file_imports
+        return all_files, file_map, file_imports, facts
 
     for full_path in sorted(_file_snapshot):
         if not source_path_allowed(
             full_path, include_tool_source=include_tool_source, scan_root=scan_root
         ):
+            facts["excluded"].setdefault("tool_source_boundary", []).append(full_path)
             continue
         record = _file_snapshot[full_path]
         content = record.get("content")
         imports = record.get("imports")
         if not isinstance(content, str) or not isinstance(imports, list):
+            facts["failed"].setdefault("invalid_snapshot_record", []).append(full_path)
             continue
         all_files.append(full_path)
         file_map[full_path] = content
+        if full_path.endswith(".py") and _python_parse_failed(content):
+            facts["parse_failed"].append(full_path)
         if content:
             file_imports[full_path] = parse_imports_with_nature(content, full_path)
         else:
@@ -944,7 +1026,7 @@ def _collect_corpus_sources(
                 {"raw_import": str(value), "import_nature": "runtime"}
                 for value in imports
             ]
-    return all_files, file_map, file_imports
+    return all_files, file_map, file_imports, facts
 
 
 def _build_kotlin_index(
@@ -2577,12 +2659,140 @@ def _extract_corpus_type_shapes(
     return type_shapes
 
 
+def _coverage_block(
+    *,
+    scan_root_norm: str,
+    accounting: Optional[Dict[str, Any]],
+    collect_facts: Dict[str, Any],
+    excluded_by_calibration: List[str],
+    graph_files: List[str],
+    ignore_dirs: Set[str],
+) -> Dict[str, Any]:
+    """Assemble the coverage accounting block for one graph build.
+
+    Invariant: files_discovered = files_analyzed + files_excluded +
+    files_failed. ``files_discovered`` is the candidate count from
+    discovery accounting when available (filesystem or cache caller),
+    so the invariant is a real check, not a definition. A snapshot
+    supplied without accounting synthesizes the candidate count from
+    its own keys and declares the unsupported-extension count
+    unknown instead of inventing it.
+    """
+    excluded: Dict[str, List[str]] = {}
+    failed: Dict[str, List[str]] = {}
+
+    def _merge(target: Dict[str, List[str]], source: Any) -> None:
+        if not isinstance(source, dict):
+            return
+        for reason, paths in source.items():
+            if isinstance(paths, list) and paths:
+                target.setdefault(str(reason), []).extend(str(p) for p in paths)
+
+    if accounting:
+        _merge(excluded, accounting.get("excluded"))
+        _merge(failed, accounting.get("failed"))
+    _merge(excluded, collect_facts.get("excluded"))
+    _merge(failed, collect_facts.get("failed"))
+    if collect_facts.get("read_failed"):
+        failed.setdefault("read_failed", []).extend(collect_facts["read_failed"])
+    if excluded_by_calibration:
+        excluded.setdefault("calibration_exclude_paths", []).extend(
+            excluded_by_calibration
+        )
+    # A file can match several reasons, within one category or across
+    # both (e.g. calibration-excluded and parse-failed). Category
+    # totals count each file once: excluded wins over failed, and
+    # analyzed excludes both, so the three categories are disjoint
+    # and the invariant survives overlap. Per-reason counts stay
+    # multi-label (a file appears under every reason it matched), so
+    # they may sum above the category total — declared in definition.
+    if collect_facts.get("parse_failed"):
+        failed.setdefault("parse_failed", []).extend(collect_facts["parse_failed"])
+    excluded_paths = {p for paths in excluded.values() for p in paths}
+    failed = {
+        reason: [p for p in paths if p not in excluded_paths]
+        for reason, paths in failed.items()
+    }
+    failed_paths = {p for paths in failed.values() for p in paths}
+
+    graph_set = set(graph_files)
+    analyzed = len(graph_set - excluded_paths - failed_paths)
+    files_excluded = len(excluded_paths)
+    files_failed = len(failed_paths)
+    if accounting and isinstance(accounting.get("candidate_files"), int):
+        discovered = int(accounting["candidate_files"])
+        accounting_available = True
+    else:
+        discovered = analyzed + files_excluded + files_failed
+        accounting_available = False
+
+    def _by_reason(source: Dict[str, List[str]]) -> Dict[str, Any]:
+        return {
+            reason: {
+                "count": len(sorted(set(paths))),
+                "examples": [
+                    _repo_relative_path(p, scan_root_norm)
+                    for p in sorted(set(paths))[:_COVERAGE_EXAMPLE_LIMIT]
+                ],
+            }
+            for reason, paths in sorted(source.items())
+            if paths
+        }
+
+    if accounting:
+        unsupported: Dict[str, Any] = {
+            "count": int(accounting.get("unsupported_extension_count", 0)),
+            "examples": [
+                _repo_relative_path(p, scan_root_norm)
+                for p in accounting.get("unsupported_extension_examples", [])
+            ],
+        }
+    else:
+        unsupported = {"count": None, "examples": []}
+
+    return {
+        "definition": (
+            "files_discovered counts candidate files outside ignored "
+            "and dot-prefixed directories whose name ends with a "
+            "supported source extension; files_analyzed entered the "
+            "graph and were read (Python parse failures are counted "
+            "as failed, not analyzed — the file remains a graph node, "
+            "its edges may be empty; failed is a coverage count, not "
+            "removal from the graph); unsupported-extension files "
+            "are outside files_discovered and counted separately. "
+            "A file matching several reasons is counted once in its "
+            "category total (excluded wins over failed); per-reason "
+            "counts are multi-label and may sum above the total. "
+            "Invariant: files_discovered = files_analyzed + "
+            "files_excluded + files_failed."
+        ),
+        "accounting_available": accounting_available,
+        "ignore_dirs": sorted(
+            (accounting or {}).get("ignore_dirs") or ignore_dirs
+        ),
+        "dot_dirs_pruned": True,
+        "files_discovered": discovered,
+        "files_analyzed": analyzed,
+        "files_excluded": files_excluded,
+        "files_failed": files_failed,
+        "excluded_by_reason": _by_reason(excluded),
+        "failed_by_reason": _by_reason(failed),
+        "unsupported_extension": unsupported,
+        "parse_failure_detection": (
+            "python_ast_only; other languages use heuristic regex "
+            "extraction with no parse-failure signal, so a malformed "
+            "non-Python file can still count as analyzed"
+        ),
+    }
+
+
 def build_shared_graph(
     scan_root: str = ".",
     ignore_dirs: Optional[Set[str]] = None,
     _file_snapshot: Optional[Dict[str, Dict[str, Any]]] = None,
     include_tool_source: bool = False,
     _calibration_discovered_paths: Optional[Sequence[str]] = None,
+    _coverage_accounting: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Bangun SharedGraph dari satu discovery pass atau snapshot tervalidasi.
@@ -2617,7 +2827,7 @@ def build_shared_graph(
             reverse=True,
         )
 
-    all_files, file_map, file_imports = _collect_corpus_sources(
+    all_files, file_map, file_imports, collect_facts = _collect_corpus_sources(
         scan_root, ignore_dirs, _file_snapshot, include_tool_source
     )
     pre_exclude_files = list(all_files)
@@ -2741,6 +2951,14 @@ def build_shared_graph(
             ),
         },
     }
+    result["coverage"] = _coverage_block(
+        scan_root_norm=scan_root_norm,
+        accounting=_coverage_accounting or collect_facts.get("accounting"),
+        collect_facts=collect_facts,
+        excluded_by_calibration=excluded_by_calibration,
+        graph_files=all_files,
+        ignore_dirs=ignore_dirs,
+    )
     if calibration_state is not None:
         if cal_config is not None:
             audit_source_paths = (
