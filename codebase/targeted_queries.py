@@ -10,6 +10,7 @@ Targeted file queries:
 
 from codebase.topology_analyzers import (
     query_impact,
+    query_importers,
     query_outline,
     query_brief,
     analyze_cycle_breaks,
@@ -17,6 +18,7 @@ from codebase.topology_analyzers import (
 
 __all__ = [
     "query_impact",
+    "query_importers",
     "query_outline",
     "query_brief",
     "analyze_cycle_breaks",

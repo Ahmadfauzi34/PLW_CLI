@@ -331,6 +331,71 @@ def cmd_topology(args: List[str]) -> int:
     return code
 
 
+def cmd_importers(args: List[str]) -> int:
+    """Who imports this file: certain reverse edges, ambiguous labeled."""
+    parser = _PlwArgumentParser(
+        prog="plw importers",
+        description="Reverse file edges: every file that imports FILE, "
+                    "as file:line. Certain importers are resolved static "
+                    "edges; ambiguous candidates (variant twins, "
+                    "dynamic-import basenames) are listed separately with "
+                    "their labels — liveness unproven, never merged into "
+                    "the certain list.",
+        epilog="Argument order: file first, root second "
+               "(plw importers src/a.ts .); --root DIR always wins. "
+               "The line is a heuristic evidence pointer "
+               "(specifier-matched), not full precision: the edge "
+               "is the fact, the line is where to verify it. "
+               "Value+type importers are labeled [mixed]. "
+               "An unknown file or zero importers is stated plainly. "
+               "Next: plw impact for transitive downstream, "
+               "plw ast callers for symbol callers.",
+    )
+    parser.add_argument("file", help="target file (path, suffix, or unique stem)")
+    parser.add_argument("root", nargs="?", default=".", help="target repo root (default: .)")
+    parser.add_argument("--root", default=None, dest="root_flag", help="explicit root; wins over positional")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="machine-readable envelope")
+    opts = _parse_cli_args(parser, args)
+    root = opts.root_flag if opts.root_flag is not None else opts.root
+    result = hott_kernel.kernel_importers(root, opts.file)
+    if opts.as_json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0 if result.get("exists") else 3
+    if result.get("error") and not result.get("exists"):
+        print(f"# [PLW Importers] {opts.file}: not in graph ({result['error']})")
+        for cand in result.get("candidate_targets", []) or []:
+            print(f"  candidate: {cand}")
+        print("# Next: plw topology for the file map, or check the path/root.")
+        return 3
+    root_abs = os.path.abspath(root)
+    def _rel(path: str) -> str:
+        try:
+            rel = os.path.relpath(path, root_abs)
+        except ValueError:
+            return path
+        return path if rel.startswith("..") else rel
+    print(f"# [PLW Importers] {_rel(str(result.get('target')))}")
+    importers = result.get("importers", []) or []
+    if importers:
+        for row in importers:
+            loc = f"{_rel(row['file'])}:{row['line']}" if row.get("line") else _rel(row["file"])
+            nature = row.get("import_nature")
+            suffix = f"  [{nature}]" if nature and nature != "runtime" else ""
+            print(f"{loc}{suffix}")
+    else:
+        print("# No certain importers in the static graph.")
+    ambiguous = result.get("ambiguous_importers", []) or []
+    if ambiguous:
+        print(f"# Ambiguous candidates (liveness unproven): {len(ambiguous)}")
+        for row in ambiguous:
+            loc = f"{_rel(row['file'])}:{row['line']}" if row.get("line") else _rel(row["file"])
+            label = row.get("resolution") or "ambiguous"
+            if row.get("reason"):
+                label += f"/{row['reason']}"
+            print(f"  ? {loc}  [{label}]")
+    return 0
+
+
 def cmd_mermaid(args: List[str]) -> int:
     """Generate a multi-depth Mermaid architecture & dependency diagram (depths 1..4)."""
     parser = _PlwArgumentParser(prog="plw mermaid")

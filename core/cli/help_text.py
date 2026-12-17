@@ -41,6 +41,7 @@ and output, `plw capability describe <command> --json` for its contract,
   plw steer [root] [--json]             cross-domain architectural steering
   plw simplify [root] [--json]          simplification candidates; never a patch
   plw brief|impact|outline <file> [root] [--json]   single-file profile / downstream impact / symbols
+  plw importers <file> [root] [--json]  who imports this file (file:line; ambiguous labeled separately)
 
 2. Code-change tasks (receipt pipeline)
   plw agent orient [root] --task TASK [--target file] [--json]

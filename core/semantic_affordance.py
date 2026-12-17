@@ -477,6 +477,18 @@ COMMAND_CONTRACTS.update({
         ["behavioral correctness"],
         "skills/code-change-and-session-workflow.md",
     ),
+    "importers": _contract(
+        "Reverse File Importers",
+        ["reverse dependency edges", "who imports this file"],
+        ["importers", "reverse imports"],
+        ["grep", "text similarity", "runtime tracing"],
+        "A target file is known but its direct importers are not.",
+        "Certain static importers as file:line, ambiguous candidates labeled separately.",
+        ["certain importers", "ambiguous importers", "target existence"],
+        ["IMPORTERS_PROJECTED", "TARGET_UNRESOLVED"],
+        ["transitive impact", "runtime behavior", "ambiguous liveness"],
+        "skills/code-change-and-session-workflow.md",
+    ),
     "outline": _contract(
         "Source Structure Outline",
         ["symbol indexing", "source outline", "static structure extraction"],
