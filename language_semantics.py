@@ -2349,6 +2349,223 @@ def worker_url_imports(content: str) -> List[str]:
     return specifiers
 
 
+def _blank_js_comments(content: str) -> str:
+    """Blank // and /* */ comments, keep strings and positions."""
+    out: List[str] = []
+    i, n = 0, len(content)
+    while i < n:
+        ch = content[i]
+        nxt = content[i + 1] if i + 1 < n else ""
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                out.append(content[i])
+                if content[i] == "\\" and i + 1 < n:
+                    out.append(content[i + 1])
+                    i += 2
+                    continue
+                if content[i] == quote:
+                    i += 1
+                    break
+                i += 1
+        elif ch == "/" and nxt == "/":
+            while i < n and content[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "/" and nxt == "*":
+            out.append("  ")
+            i += 2
+            while i < n and content[i:i + 2] != "*/":
+                out.append("\n" if content[i] == "\n" else " ")
+                i += 1
+            if i < n:
+                out.append("  ")
+                i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+_DYNAMIC_CONTEXT_REGEX = re.compile(
+    r"(?<![\w$.])(import|path\s*\.\s*(?:join|resolve))\s*\("
+)
+_STRING_LITERAL_REGEX = re.compile(r"""['"`]([^'"`\\]+)['"`]""")
+
+
+def dynamic_import_basename_refs(content: str) -> List[Tuple[str, str]]:
+    """(basename, reason) literals composed into a dynamic path.
+
+    ``import(path.join(dir, 'node.mjs'))`` references a module whose
+    directory is computed, so the literal alone cannot prove which
+    same-named file loads. Only a basename literal (no path
+    separator, source extension) inside an ``import(...)`` or
+    ``path.join``/``path.resolve`` expression counts; the same string
+    elsewhere (a constant, a log line, an existsSync check on a bare
+    name) is not a reference. Callers must treat matches as
+    ambiguous candidates, never certain edges.
+
+    The reason separates evidence strength: ``dynamic_import`` when
+    the literal sits inside an ``import(...)`` expression (a load is
+    proven, only the directory is not), versus
+    ``path_composition_only`` for a bare ``path.join``/``resolve``
+    with no import around it — that proves a path is composed,
+    possibly only for an existence check, a weaker existence
+    reference. When both contexts contain the same literal the
+    stronger reason wins.
+    """
+    clean = _blank_js_comments(content)
+    reasons: Dict[str, str] = {}
+    order: List[str] = []
+    for match in _DYNAMIC_CONTEXT_REGEX.finditer(clean):
+        reason = (
+            "dynamic_import"
+            if match.group(1) == "import"
+            else "path_composition_only"
+        )
+        # Balanced-paren scan from the opening paren, string-aware.
+        depth = 0
+        i = match.end() - 1
+        start = i
+        while i < len(clean):
+            ch = clean[i]
+            if ch in ("'", '"', "`"):
+                quote = ch
+                i += 1
+                while i < len(clean) and clean[i] != quote:
+                    i += 2 if clean[i] == "\\" else 1
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        expr = clean[start:i + 1]
+        for literal in _STRING_LITERAL_REGEX.findall(expr):
+            lit = literal.strip()
+            if (
+                "/" not in lit
+                and "\\" not in lit
+                and lit.lower().endswith(JS_SOURCE_EXTENSIONS)
+            ):
+                if lit not in reasons:
+                    reasons[lit] = reason
+                    order.append(lit)
+                elif reason == "dynamic_import":
+                    reasons[lit] = reason
+    return [(lit, reasons[lit]) for lit in order]
+
+
+def dynamic_import_basenames(content: str) -> List[str]:
+    """Basename literals only; see dynamic_import_basename_refs."""
+    return [lit for lit, _ in dynamic_import_basename_refs(content)]
+
+
+def _mask_js_strings_and_comments(content: str) -> str:
+    """Blank string/comment contents, keep code and positions."""
+    clean = _blank_js_comments(content)
+    out: List[str] = []
+    i, n = 0, len(clean)
+    while i < n:
+        ch = clean[i]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                if clean[i] == "\\" and i + 1 < n:
+                    out.append("  ")
+                    i += 2
+                    continue
+                if clean[i] == quote:
+                    out.append(quote)
+                    i += 1
+                    break
+                out.append("\n" if clean[i] == "\n" else " ")
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+_USAGE_STRING_REGEX = re.compile(r"""['"`][^'"`]*\busage\s*:""", re.IGNORECASE)
+_MAIN_GUARD_REGEX = re.compile(
+    r"require\.main\s*===?\s*module"
+    r"|import\.meta\.url\s*===?"
+    r"|process\.argv\[1\]"
+)
+_DEFINED_FN_REGEX = re.compile(
+    r"^(?:export\s+)?(?:async\s+)?function\s+(\w+)"
+    r"|^(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*"
+    r"(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|\w+\s*=>)",
+    re.MULTILINE,
+)
+_TOP_CALL_REGEX = re.compile(r"^\s*(?:await\s+|void\s+)?(\w+)\s*\(")
+
+
+def cli_entrypoint_candidate(content: str) -> Optional[str]:
+    """Declared CLI-entrypoint signal, or None.
+
+    Two content signals, both weaker than a declared entrypoint
+    (shebang, package.json, manifest), so callers report a
+    *candidate*, never certainty:
+
+    - ``cli_argv``: ``process.argv`` read at top level (brace depth
+      zero — inside a function it is library code) together with a
+      usage string or a main guard.
+    - ``top_level_main_call``: a locally defined function invoked at
+      top level in a file with no exports — running the file is the
+      point (``trainRL().catch(console.error)``). A file that
+      exports (ESM ``export`` or CommonJS ``module.exports`` /
+      ``exports.``) is a library with an init call, not this signal.
+
+    Directory location (``scripts/``) is deliberately not a signal.
+    Brace depth is a heuristic over masked strings/comments; regex
+    literals containing braces can skew it, which is why the result
+    is a candidate class rather than an entrypoint claim.
+    """
+    masked = _mask_js_strings_and_comments(content)
+    depth = 0
+    argv_top_level = False
+    defined = {
+        m.group(1) or m.group(2) for m in _DEFINED_FN_REGEX.finditer(masked)
+    }
+    has_exports = bool(re.search(
+        r"^export\b"
+        r"|^\s*(?:module\s*\.\s*exports|exports\s*(?:\.|\[|=))",
+        masked, re.MULTILINE,
+    ))
+    top_call = False
+    for line in masked.split("\n"):
+        if depth == 0:
+            if "process.argv" in line:
+                argv_top_level = True
+            call = _TOP_CALL_REGEX.match(line)
+            if (
+                call
+                and call.group(1) in defined
+                and not re.match(
+                    r"^\s*(?:async\s+)?function\b", line
+                )
+            ):
+                top_call = True
+        depth += line.count("{") - line.count("}")
+        if depth < 0:
+            depth = 0
+    if argv_top_level and (
+        _USAGE_STRING_REGEX.search(content)
+        or _MAIN_GUARD_REGEX.search(masked)
+    ):
+        return "cli_argv"
+    if top_call and not has_exports:
+        return "top_level_main_call"
+    return None
+
+
 def _package_json_dirs(
     scan_root: str, ignore_dirs: Optional[Set[str]]
 ) -> List[str]:
@@ -2564,6 +2781,9 @@ __all__ = [
     "package_json_entrypoints",
     "package_json_public_surface",
     "worker_url_imports",
+    "dynamic_import_basenames",
+    "dynamic_import_basename_refs",
+    "cli_entrypoint_candidate",
     "parse_python_imports",
     "python_parse_failed",
     "pick_preferred_entrypoint",

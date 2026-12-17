@@ -65,6 +65,8 @@ from language_semantics import (
     package_json_entrypoints as _package_json_entrypoints,
     package_json_public_surface as _package_json_public_surface,
     worker_url_imports as _worker_url_imports,
+    dynamic_import_basename_refs as _dynamic_import_basename_refs,
+    cli_entrypoint_candidate as _cli_entrypoint_candidate,
     parse_kotlin_imports as _parse_kotlin_imports,
     parse_python_imports,
     python_parse_failed as _python_parse_failed,
@@ -2587,25 +2589,126 @@ def _annotate_ambiguous_variant_groups(
     node_metadata: Dict[str, Dict[str, Any]],
     ambiguous_edges: List[Dict[str, Any]],
 ) -> None:
-    """Mark variant twins referenced only at group level.
+    """Mark files referenced only through ambiguous edges.
 
     `fan_in` stays certain-edges-only; the potential reference is
     explicit metadata so orphan/test/cycle consumers can report the
-    group as referenced while per-variant liveness stays unproven.
+    file as potentially referenced while liveness stays unproven.
+    Variant-twin and dynamic-import-basename edges annotate separate
+    fields; `fan_in_ambiguous` counts distinct importers across both.
     """
     referenced_by: Dict[str, Set[str]] = {}
-    candidates_of: Dict[str, List[str]] = {}
+    variant_by: Dict[str, Set[str]] = {}
+    variant_candidates: Dict[str, List[str]] = {}
+    dynamic_by: Dict[str, Set[str]] = {}
+    dynamic_candidates: Dict[str, List[str]] = {}
+    dynamic_reasons: Dict[str, Set[str]] = {}
     for edge in ambiguous_edges:
         target = edge["target"]
         referenced_by.setdefault(target, set()).add(edge["source"])
-        candidates_of[target] = list(edge["candidates"])
+        if edge.get("resolution") == "ambiguous_dynamic_import_basename":
+            dynamic_by.setdefault(target, set()).add(edge["source"])
+            dynamic_candidates[target] = list(edge["candidates"])
+            if edge.get("reason"):
+                dynamic_reasons.setdefault(target, set()).add(
+                    edge["reason"]
+                )
+        else:
+            variant_by.setdefault(target, set()).add(edge["source"])
+            variant_candidates[target] = list(edge["candidates"])
     for target, importers in referenced_by.items():
         meta = node_metadata.get(target)
         if meta is None:
             continue
         meta["fan_in_ambiguous"] = len(importers)
-        meta["variant_group_candidates"] = candidates_of[target]
-        meta["variant_group_referenced_by"] = sorted(importers)
+        if target in variant_by:
+            meta["variant_group_candidates"] = variant_candidates[target]
+            meta["variant_group_referenced_by"] = sorted(variant_by[target])
+        if target in dynamic_by:
+            meta["dynamic_import_candidates"] = dynamic_candidates[target]
+            meta["dynamic_import_referenced_by"] = sorted(dynamic_by[target])
+            meta["dynamic_import_reasons"] = sorted(
+                dynamic_reasons.get(target, set())
+            )
+
+
+_JS_FILE_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+                       ".mts", ".cts")
+
+
+def _dynamic_import_ambiguous_edges(
+    all_files: List[str],
+    file_map: Dict[str, str],
+    certain_edges: List[Tuple[str, str]],
+) -> List[Dict[str, Any]]:
+    """Ambiguous candidate edges from dynamic-import basename literals.
+
+    ``import(path.join(dir, 'node.mjs'))`` proves a same-named module
+    is loaded from a computed directory, not which same-named file.
+    Every in-repo file with that basename is a labeled candidate in
+    `ambiguous_edges`, outside the certain graph — even a single
+    candidate, because the computed directory may point outside the
+    repo. Targets already certain-edge targets of the same source
+    are not re-recorded as ambiguous. Each edge carries its
+    evidence `reason`: `dynamic_import` (literal inside an
+    import(...) — a load is proven) versus
+    `path_composition_only` (bare path.join/resolve — a composed
+    path, possibly only an existence check, weaker).
+    """
+    by_basename: Dict[str, List[str]] = {}
+    for fp in all_files:
+        by_basename.setdefault(os.path.basename(fp), []).append(fp)
+    certain = set(certain_edges)
+    edges: List[Dict[str, Any]] = []
+    for fp in all_files:
+        if not fp.lower().endswith(_JS_FILE_EXTENSIONS):
+            continue
+        for basename, reason in _dynamic_import_basename_refs(
+            file_map[fp]
+        ):
+            candidates = sorted(
+                c for c in by_basename.get(basename, []) if c != fp
+            )
+            candidates = [
+                c for c in candidates if (fp, c) not in certain
+            ]
+            for target in candidates:
+                edges.append({
+                    "source": fp,
+                    "target": target,
+                    "resolution": "ambiguous_dynamic_import_basename",
+                    "reason": reason,
+                    "candidates": candidates,
+                    "raw_import": basename,
+                    "import_nature": "runtime",
+                })
+    return edges
+
+
+def _annotate_entrypoint_candidates(
+    all_files: List[str],
+    file_map: Dict[str, str],
+    node_metadata: Dict[str, Dict[str, Any]],
+) -> None:
+    """Mark unreferenced JS/TS files carrying a CLI content signal.
+
+    Only fan_in=0 non-entrypoint non-test files: an imported file's
+    argv read or top-level call is library behavior. The result is a
+    declared candidate class, not an entrypoint claim.
+    """
+    for fp in all_files:
+        if not fp.lower().endswith(_JS_FILE_EXTENSIONS):
+            continue
+        meta = node_metadata[fp]
+        if (
+            meta.get("fan_in", 0) != 0
+            or meta.get("is_entrypoint")
+            or meta.get("is_test")
+        ):
+            continue
+        reason = _cli_entrypoint_candidate(file_map[fp])
+        if reason:
+            meta["entrypoint_candidate"] = reason
 
 
 def _finalize_edge_metadata(
@@ -2914,10 +3017,14 @@ def build_shared_graph(
     )
 
     _compute_degree_metrics(all_files, edges, node_metadata)
+    resolution_state.ambiguous_edges.extend(
+        _dynamic_import_ambiguous_edges(all_files, file_map, edges)
+    )
     _annotate_variant_shadows(node_metadata, kotlin_index)
     _annotate_ambiguous_variant_groups(
         node_metadata, resolution_state.ambiguous_edges
     )
+    _annotate_entrypoint_candidates(all_files, file_map, node_metadata)
     boundaries, file_to_boundary = _detect_boundaries(all_files, scan_root)
     type_shapes = _extract_corpus_type_shapes(all_files, file_map)
 
