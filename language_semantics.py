@@ -2312,6 +2312,227 @@ def package_json_entrypoints(
     return entrypoints
 
 
+
+_WORKER_URL_REGEX = re.compile(
+    r"""new\s+(?:Shared)?Worker\s*\(\s*new\s+URL\(\s*["']([^"']+)["']"""
+    r"""\s*,\s*import\.meta\.url\s*\)"""
+)
+
+
+def worker_url_imports(content: str) -> List[str]:
+    """Relative module specifiers from the worker-construction idiom.
+
+    Only ``new Worker(new URL('<lit>', import.meta.url))`` (or
+    ``SharedWorker``) counts: that is the Angular/Vite idiom for a
+    real reference to a sibling module, often without extension. A
+    bare ``new URL('<lit>', import.meta.url)`` elsewhere is usually a
+    non-module asset (image, stylesheet, data file), so it must not
+    become an import edge; the indirect form (URL bound to a variable
+    first, then passed to ``Worker``) is a declared miss. Only
+    relative literals count — a bare name resolves against the
+    importing file's directory per URL semantics, so it is normalized
+    to ``./<name>``. Absolute, scheme (``https:``, ``data:``,
+    ``blob:``), and protocol-relative literals are external and never
+    become edges.
+    """
+    specifiers: List[str] = []
+    for literal in _WORKER_URL_REGEX.findall(content):
+        lit = literal.strip().split("?")[0].split("#")[0]
+        if not lit or lit.startswith("/") or "://" in lit:
+            continue
+        if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", lit):
+            continue
+        if not lit.startswith("."):
+            lit = "./" + lit
+        if lit not in specifiers:
+            specifiers.append(lit)
+    return specifiers
+
+
+def _package_json_dirs(
+    scan_root: str, ignore_dirs: Optional[Set[str]]
+) -> List[str]:
+    ignored = set(_DEFAULT_MANIFEST_SKIP_DIRS)
+    if ignore_dirs:
+        ignored.update(ignore_dirs)
+    manifest_dirs: List[str] = []
+    for dirpath, dirnames, filenames in os.walk(scan_root):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in ignored and not d.startswith(".")
+        )
+        if "package.json" in filenames:
+            manifest_dirs.append(dirpath)
+    return sorted(manifest_dirs)
+
+
+def _npm_glob_regex(pattern: str) -> "re.Pattern[str]":
+    return re.compile("^(?:" + _npm_glob_body(pattern) + ")$")
+
+
+def _npm_glob_body(pattern: str) -> str:
+    """Translate an npm ``files[]`` glob to a regex (minimatch subset).
+
+    ``*`` and ``?`` do not cross ``/``; ``**`` does (``**/`` also
+    matches zero directories). Character classes and ``{a,b}``
+    alternation are supported. Declared simplifications versus full
+    minimatch: no extglob (``+(...)`` etc.), no backslash escaping,
+    and ``*`` matches leading dots.
+    """
+    out: List[str] = []
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if pattern.startswith("**/", i):
+                out.append("(?:.*/)?")
+                i += 3
+            elif pattern.startswith("/**", i) and i + 3 == n:
+                out.append("(?:/.*)?")
+                i += 3
+            elif pattern.startswith("**", i):
+                out.append(".*")
+                i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pattern[j] in "!^":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 1
+            if j >= n:
+                out.append(re.escape(ch))
+                i += 1
+            else:
+                body = pattern[i + 1:j]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                out.append("[" + body.replace("\\", "\\\\") + "]")
+                i = j + 1
+        elif ch == "{":
+            depth, j = 1, i + 1
+            while j < n and depth:
+                if pattern[j] == "{":
+                    depth += 1
+                elif pattern[j] == "}":
+                    depth -= 1
+                j += 1
+            if depth:
+                out.append(re.escape(ch))
+                i += 1
+            else:
+                inner = pattern[i + 1:j - 1]
+                parts, depth2, start = [], 0, 0
+                for k, c in enumerate(inner):
+                    if c == "{":
+                        depth2 += 1
+                    elif c == "}":
+                        depth2 -= 1
+                    elif c == "," and depth2 == 0:
+                        parts.append(inner[start:k])
+                        start = k + 1
+                parts.append(inner[start:])
+                out.append(
+                    "(?:"
+                    + "|".join(_npm_glob_body(p) for p in parts)
+                    + ")"
+                )
+                i = j
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    return "".join(out)
+
+
+def _npm_files_match(rel: str, pattern: str) -> bool:
+    """True when npm ``files[]`` entry ``pattern`` covers ``rel``.
+
+    An entry naming a directory covers everything under it, so a
+    match on any ancestor directory of ``rel`` also counts.
+    """
+    regex = _npm_glob_regex(pattern)
+    if regex.match(rel):
+        return True
+    parts = rel.split("/")
+    return any(
+        regex.match("/".join(parts[:k])) for k in range(1, len(parts))
+    )
+
+
+def package_json_public_surface(
+    scan_root: str,
+    all_files_set: Set[str],
+    ignore_dirs: Optional[Set[str]] = None,
+) -> Dict[str, str]:
+    """Source files declared publishable via package.json ``files[]``.
+
+    ``files[]`` is a publish list, not an entrypoint declaration: a
+    listed file may be dead code that merely ships. It is therefore
+    NOT an entrypoint and NOT an edge — it is a declared public
+    surface (reason ``package_files``) so the orphan surface can
+    state "no in-repo importer, registered for publish" instead of
+    claiming the file is unreferenced. Entries may name a file, a
+    directory (everything under it), or a glob, matched with npm
+    semantics: ``*`` does not cross ``/`` (``**`` does), and ``!``
+    entries exclude in order — a later positive entry re-includes
+    what an earlier negation removed.
+    """
+    if not scan_root or not os.path.isdir(scan_root):
+        return {}
+    surface: Dict[str, str] = {}
+    for pkg_dir in _package_json_dirs(scan_root, ignore_dirs):
+        try:
+            with open(
+                os.path.join(pkg_dir, "package.json"),
+                "r", encoding="utf-8", errors="ignore",
+            ) as fh:
+                data = json.loads(fh.read())
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        files_val = data.get("files")
+        if not isinstance(files_val, list):
+            continue
+        pkg_norm = normalize_path(pkg_dir)
+
+        def _rel(fp: str) -> Optional[str]:
+            if pkg_norm in ("", "."):
+                return fp
+            prefix = pkg_norm + "/"
+            return fp[len(prefix):] if fp.startswith(prefix) else None
+
+        included: Set[str] = set()
+        for entry in files_val:
+            if not isinstance(entry, str) or not entry.strip():
+                continue
+            raw = entry.strip()
+            negated = raw.startswith("!")
+            pattern = normalize_path(raw[1:] if negated else raw)
+            if not pattern or pattern.startswith("../"):
+                continue
+            # Ordered, per npm: each entry adds to or removes from
+            # the running set, so "!x" followed by "x" re-includes x.
+            for fp in all_files_set:
+                rel = _rel(fp)
+                if rel is None:
+                    continue
+                if _npm_files_match(rel, pattern):
+                    if negated:
+                        included.discard(fp)
+                    else:
+                        included.add(fp)
+        for fp in sorted(included):
+            surface.setdefault(fp, "package_files")
+    return surface
+
+
 __all__ = [
     "DECLARATION_FILE_EXTENSIONS",
     "JS_RESOLUTION_EXTENSIONS",
@@ -2341,6 +2562,8 @@ __all__ = [
     "non_cyclic_rust_edges",
     "normalize_path",
     "package_json_entrypoints",
+    "package_json_public_surface",
+    "worker_url_imports",
     "parse_python_imports",
     "python_parse_failed",
     "pick_preferred_entrypoint",

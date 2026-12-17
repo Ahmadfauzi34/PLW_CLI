@@ -81,9 +81,10 @@ except ImportError:
 
 
 ANALYZER_REGISTRY: Dict[str, Dict[str, Any]] = {}
-# v2: suppressed entries carry rule_type (coverage manifest); bump
-# invalidates analyzer caches written without it.
-ANALYZER_ENGINE_SCHEMA_VERSION = "analyzer-engine-v2"
+# v2: suppressed entries carry rule_type (coverage manifest).
+# v3: node metadata carries public_surface (package.json files[]);
+# bump invalidates caches written without it.
+ANALYZER_ENGINE_SCHEMA_VERSION = "analyzer-engine-v3"
 
 
 def register_analyzer(name: str, fn: Any, description: str, category: str, available: bool = True) -> None:
@@ -102,6 +103,7 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
     metadata = shared_graph.get("node_metadata", {})
     variant_shadows = []
     variant_group_referenced = []
+    inventory = []
 
     for fp, meta in metadata.items():
         fan_in = meta.get("fan_in", 0)
@@ -127,6 +129,25 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
                     ),
                 })
                 continue
+            if meta.get("public_surface"):
+                # Publish-registered (package.json files[]) with no
+                # in-repo importer: inventory, not an orphan finding.
+                # The fact stays readable; files[] can contain dead
+                # code, so this is not an entrypoint claim.
+                inventory.append({
+                    "type": "public_surface",
+                    "file": fp,
+                    "reason": meta["public_surface"],
+                    "fan_in": 0,
+                    "observation": (
+                        f"File '{fp}' has fan_in=0 and is not an "
+                        f"entrypoint, but is declared in package.json "
+                        f"files[] (publish surface). No in-repo "
+                        f"importer; liveness outside the repo is "
+                        f"unproven."
+                    ),
+                })
+                continue
             findings.append({
                 "type": "unreferenced_file",
                 "file": fp,
@@ -137,6 +158,7 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
                 ),
             })
 
+    inventory.sort(key=lambda f: f["file"])
     findings.sort(key=lambda f: f["file"])
     variant_shadows.sort(key=lambda s: s["file"])
     variant_group_referenced.sort(key=lambda s: s["file"])
@@ -144,6 +166,7 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "analyzer": "topo.orphan",
         "findings": findings,
+        "inventory": inventory,
         "summary": {
             "total_findings": len(findings),
             "variant_shadow_suppressed": variant_shadows,
