@@ -49,12 +49,14 @@ pack is ready. Read `readiness.action` and `readiness.task_postcondition` before
 interpreting any task status. `plw version --json` returns the version without
 requiring a target repository.
 
-For an agent encountering an unfamiliar repository, the official first-contact entrypoint is:
+Start with `plw doctor [root]`; then branch by question — map questions go to `plw topology`/`plw ast`, code-change tasks go to `plw agent orient --task TASK`.
 
 ```bash
+plw doctor /path/to/project --json
+plw topology /path/to/project --json          # map question
 plw agent orient /path/to/project \
   --task "describe the change or investigation" \
-  --json
+  --json                                      # code-change task
 ```
 
 The binary is self-describing. It can enumerate capability contracts and read the exact embedded skill handoff without a neighboring PLW source or skill directory:
@@ -100,15 +102,9 @@ PLW currently exposes several bounded analysis surfaces:
 - **Runtime reproduction** — Chromium/CDP exact-scenario reproduction.
 - **Causal isolation / bounded fix verification** — counterfactual support and post-fix recapture without equating symptom removal with global proof.
 
-Important authority boundaries remain explicit:
-
-```text
-Candidate ≠ Patch
-Topology ≠ Causality
-Geometry ≠ Behavior
-Runtime reproduction ≠ Root-cause proof
-Fix verified in one scenario ≠ global regression proof
-```
+Authority boundaries are strict and live in one home: see
+[AGENTS.md](AGENTS.md) (candidate ≠ patch, topology ≠ causality,
+orientation ≠ execution authority, and the rest).
 
 ## Codesearch engine (tree-sitter)
 

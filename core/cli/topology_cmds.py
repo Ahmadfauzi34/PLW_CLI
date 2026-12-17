@@ -264,16 +264,25 @@ def cmd_angular_anchors(args: List[str]) -> int:
 
 def cmd_topology(args: List[str]) -> int:
     """Bounded first-contact file→import→file orientation for a target repository."""
-    parser = _PlwArgumentParser(prog="plw topology")
-    parser.add_argument("root", nargs="?", default=".")
-    parser.add_argument("--root", default=None, dest="root_flag")
-    parser.add_argument("--top", type=int, default=8)
-    parser.add_argument("--cache-mode", default=None, choices=("auto", "refresh", "off"))
-    parser.add_argument("--full-edges", action="store_true")
-    parser.add_argument("--full-engine", action="store_true")
-    parser.add_argument("--full-engine-edges", action="store_true")
-    parser.add_argument("--compact", "--no-engine", action="store_true", dest="no_engine")
-    parser.add_argument("--json", action="store_true", dest="as_json")
+    parser = _PlwArgumentParser(
+        prog="plw topology",
+        description="Map question surface: file->import->file graph with hubs, "
+                    "entrypoints, tests, cycles (SCCs), unresolved/external "
+                    "imports. Static orientation only; topology is not causality.",
+        epilog="Example: plw topology . --json. Read unresolved imports before "
+               "trusting absence: an unreferenced file may still be a "
+               "public_surface or entrypoint_candidate in plw check inventory. "
+               "Next: plw ast defs/callers for symbols, plw agent orient for tasks.",
+    )
+    parser.add_argument("root", nargs="?", default=".", help="target repo root (default: .)")
+    parser.add_argument("--root", default=None, dest="root_flag", help="explicit root; wins over positional")
+    parser.add_argument("--top", type=int, default=8, help="rows per ranked list (default: 8)")
+    parser.add_argument("--cache-mode", default=None, choices=("auto", "refresh", "off"), help="graph cache mode")
+    parser.add_argument("--full-edges", action="store_true", help="emit every import edge")
+    parser.add_argument("--full-engine", action="store_true", help="full tree-sitter symbol layer")
+    parser.add_argument("--full-engine-edges", action="store_true", help="every engine symbol edge")
+    parser.add_argument("--compact", "--no-engine", action="store_true", dest="no_engine", help="skip the engine layer")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="machine-readable envelope")
     opts = _parse_cli_args(parser, args)
     opts.root = opts.root_flag if opts.root_flag is not None else opts.root
     result = hott_kernel.kernel_topology(
