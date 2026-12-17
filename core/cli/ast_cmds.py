@@ -75,7 +75,16 @@ def cmd_ast(args: List[str]) -> int:
                "query); a single positional is the query unless it names a "
                "directory, in which case it is the root; --root DIR is always "
                "explicit. Examples: plw ast defs . Greet --json; "
-               "plw ast callers . Greet --json; plw ast doctor . --json",
+               "plw ast callers . Greet --json; plw ast doctor . --json. "
+               "Callers answers carry a graph_miss cross-check (on by "
+               "default; --no-graph-miss opts out and the answer "
+               "declares it disabled): name occurrences (engine search) "
+               "no call row covers, labeled unverified candidates with "
+               "cap, per-kind counts, and method stated; generic names "
+               "are skipped with the reason declared. "
+               "definition_occurrences_excluded counts only occurrences "
+               "the common definition pattern detected, not every "
+               "definition.",
     )
     parser.add_argument(
         "operation",
@@ -94,6 +103,11 @@ def cmd_ast(args: List[str]) -> int:
     parser.add_argument("--cache-dir", default=None)
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--no-graph-miss", action="store_true", dest="no_graph_miss",
+        help="callers only: skip the graph_miss occurrence cross-check "
+             "(on by default); the answer declares it disabled",
+    )
     parser.add_argument("--json", action="store_true", dest="as_json")
     opts = _parse_cli_args(parser, args)
     if opts.operation in ("status", "warm", "clean"):
@@ -161,12 +175,14 @@ def cmd_ast(args: List[str]) -> int:
                     opts.operation, root, names,
                     binary, discovered_via, timeout_s,
                     opts.cache_dir, opts.limit,
+                    graph_miss=not opts.no_graph_miss,
                 )
             else:
                 result = run_query(
                     opts.operation, root, query,
                     binary, discovered_via, timeout_s, opts.limit,
                     opts.cache_dir,
+                    graph_miss=not opts.no_graph_miss,
                 )
     except EngineError as exc:
         result = error_envelope(opts.operation, str(root), query or "", str(exc))
@@ -284,4 +300,30 @@ def cmd_ast(args: List[str]) -> int:
                         or (result.get("engine_result") or {}).get("related") or [])
                 for row in rows:
                     _print_row(row)
+            graph_miss = result.get("graph_miss")
+            if isinstance(graph_miss, dict):
+                for name, entry in (graph_miss.get("by_name") or {}).items():
+                    if entry.get("status") == "disabled":
+                        print(f"# Graph-miss cross-check disabled for {name} "
+                              "(--no-graph-miss; occurrences not checked)")
+                    elif entry.get("status") == "skipped":
+                        print(f"# Graph-miss cross-check skipped for {name}: "
+                              + str(entry.get("reason")))
+                    elif entry.get("status") == "unavailable":
+                        print(f"# Graph-miss cross-check unavailable for {name}: "
+                              + str(entry.get("error")))
+                    else:
+                        counts = entry.get("candidate_counts_by_kind") or {}
+                        composition = ", ".join(
+                            f"{kind} {counts.get(kind, 0)}"
+                            for kind in ("call_shaped",
+                                         "reference_shaped", "mention"))
+                        print(f"# Graph-miss candidates for {name}: "
+                              f"{entry.get('total_candidates')} unverified "
+                              f"({composition}; shown {entry.get('shown')}, "
+                              f"cap {entry.get('cap')}; occurrences no call "
+                              "row covers — not edges, read the cited line)")
+                        for cand in entry.get("candidates") or []:
+                            print(f"{cand.get('path')}:{cand.get('line')}\t"
+                                  f"[{cand.get('kind')}] {cand.get('text', '')}")
     return 0 if result.get("ok") else 3
