@@ -83,8 +83,11 @@ except ImportError:
 ANALYZER_REGISTRY: Dict[str, Dict[str, Any]] = {}
 # v2: suppressed entries carry rule_type (coverage manifest).
 # v3: node metadata carries public_surface (package.json files[]);
-# bump invalidates caches written without it.
-ANALYZER_ENGINE_SCHEMA_VERSION = "analyzer-engine-v3"
+# v4: node metadata carries entrypoint_candidate + dynamic-import
+# ambiguous candidates; bump invalidates caches written without them.
+# v5: dynamic-import candidates carry evidence reasons
+# (dynamic_import vs path_composition_only).
+ANALYZER_ENGINE_SCHEMA_VERSION = "analyzer-engine-v5"
 
 
 def register_analyzer(name: str, fn: Any, description: str, category: str, available: bool = True) -> None:
@@ -103,6 +106,7 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
     metadata = shared_graph.get("node_metadata", {})
     variant_shadows = []
     variant_group_referenced = []
+    dynamic_import_candidates = []
     inventory = []
 
     for fp, meta in metadata.items():
@@ -116,7 +120,23 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
             continue
 
         if fan_in == 0 and not is_entrypoint and not is_test:
-            if meta.get("fan_in_ambiguous", 0) > 0:
+            if meta.get("dynamic_import_referenced_by"):
+                # Recorded regardless of the class below: a
+                # public-surface or entrypoint-candidate file can
+                # also be a dynamic-import candidate, and that
+                # potential reference must stay readable.
+                dynamic_import_candidates.append({
+                    "file": fp,
+                    "status": "potential_unproven",
+                    "candidates": meta.get(
+                        "dynamic_import_candidates", []
+                    ),
+                    "referenced_by": meta[
+                        "dynamic_import_referenced_by"
+                    ],
+                    "reasons": meta.get("dynamic_import_reasons", []),
+                })
+            if meta.get("variant_group_referenced_by"):
                 # Variant group referenced, per-variant liveness
                 # unproven: not an orphan finding, and not clean-live
                 # either — listed explicitly as potential.
@@ -148,6 +168,30 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
                     ),
                 })
                 continue
+            if meta.get("entrypoint_candidate"):
+                # CLI content signal (top-level argv+usage/guard, or
+                # top-level main call without exports) with no
+                # importer: declared candidate inventory, not an
+                # entrypoint claim and not an orphan finding.
+                inventory.append({
+                    "type": "entrypoint_candidate",
+                    "file": fp,
+                    "reason": meta["entrypoint_candidate"],
+                    "fan_in": 0,
+                    "observation": (
+                        f"File '{fp}' has fan_in=0 and is not a "
+                        f"declared entrypoint, but carries a CLI "
+                        f"content signal ({meta['entrypoint_candidate']})."
+                        f" Entrypoint candidacy is unproven; nothing "
+                        f"in-repo imports it."
+                    ),
+                })
+                continue
+            if meta.get("dynamic_import_referenced_by"):
+                # Dynamic-import basename candidate: potential
+                # reference recorded above, liveness unproven —
+                # not an orphan finding, not clean-live either.
+                continue
             findings.append({
                 "type": "unreferenced_file",
                 "file": fp,
@@ -162,6 +206,7 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
     findings.sort(key=lambda f: f["file"])
     variant_shadows.sort(key=lambda s: s["file"])
     variant_group_referenced.sort(key=lambda s: s["file"])
+    dynamic_import_candidates.sort(key=lambda s: s["file"])
 
     return {
         "analyzer": "topo.orphan",
@@ -171,6 +216,7 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
             "total_findings": len(findings),
             "variant_shadow_suppressed": variant_shadows,
             "variant_group_referenced": variant_group_referenced,
+            "dynamic_import_candidates": dynamic_import_candidates,
         },
     }
 

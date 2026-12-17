@@ -138,6 +138,7 @@ _INVENTORY_TYPES = frozenset({
     "boundary_without_public_api",
     "dependency_reach",
     "public_surface",
+    "entrypoint_candidate",
 })
 
 
