@@ -64,6 +64,17 @@ Contract
   and ``summary.shown`` the count after, so a caller can tell a
   truncated answer from a complete one.  A negative limit is
   rejected (fail-closed).
+* Graph-miss cross-check.  ``callers`` answers (single and batch)
+  carry ``graph_miss``: word-boundary name occurrences from the
+  engine's own ``--all`` search that no call row covers, labeled
+  unverified candidates (never edges), capped with total/method
+  stated; generic/short names are skipped with the reason declared,
+  and a failed cross-check is declared ``unavailable`` rather than
+  silently absent.  On by default; ``--no-graph-miss`` opts out and
+  the answer declares the cross-check disabled instead of omitting
+  it.  ``definition_occurrences_excluded`` counts only occurrences
+  the common definition pattern matched — not a complete definition
+  census.
 """
 
 from __future__ import annotations
@@ -74,6 +85,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -602,6 +614,197 @@ def error_envelope(mode: str, root: str, query: str, error: str) -> Dict[str, An
     }
 
 
+# -- Graph-miss cross-check (callers answer point) --------------------
+#
+# `--callers` is structural: it only sees call expressions the AST
+# recognises. Method references (`::ownsDraft`), callback values,
+# JSX/decorator uses and dynamic dispatch leave no call row, so a
+# zero/low caller count can read as "unused" when the name plainly
+# occurs. At the answer point we therefore cross-check name
+# occurrences with the engine's own search (`--all`, full snippets)
+# and report occurrences that no call row covers as *unverified
+# candidates* — never as edges. Generic names are skipped with the
+# reason declared (occurrence lists for `update` are noise, not
+# boundary honesty), and the candidate list is capped with the total
+# stated, so truncation is never silent.
+
+GRAPH_MISS_CAP = 20
+GRAPH_MISS_GENERIC_NAMES = frozenset({
+    "add", "apply", "build", "call", "check", "close", "create",
+    "data", "delete", "error", "format", "get", "handle", "init",
+    "load", "main", "make", "name", "new", "open", "parse",
+    "process", "read", "remove", "render", "result", "run", "save",
+    "set", "setup", "start", "stop", "test", "update", "value",
+    "write",
+})
+GRAPH_MISS_METHOD = (
+    "engine search --all (full snippets) word-boundary occurrences of "
+    "the trailing name, minus lines already covered by call rows and "
+    "definition lines matched by the common definition pattern "
+    "(definition_occurrences_excluded counts only those pattern "
+    "matches, not every definition); candidates are unverified, "
+    "not edges"
+)
+GRAPH_MISS_DEFINITION_NOTE = (
+    "definition_occurrences_excluded counts only occurrences the "
+    "common definition pattern detected (func/function/fun/def/class/"
+    "interface/struct/enum/trait/impl + name); it is not a complete "
+    "definition census — definition shapes the pattern misses stay "
+    "in the candidate list"
+)
+
+
+def _graph_miss_for_name(
+    binary: Path, root: Path, name: str,
+    call_rows: List[Dict[str, Any]], timeout_s: int,
+    cache_dir: Optional[Path], cache_dir_supported: bool,
+) -> Dict[str, Any]:
+    base = _callee_base(name)
+    entry: Dict[str, Any] = {"name": name, "trailing_name": base}
+    if len(base) < 4 or base.lower() in GRAPH_MISS_GENERIC_NAMES:
+        entry.update({
+            "status": "skipped",
+            "reason": (
+                f"generic/short name '{base}': occurrence cross-check "
+                "would be noise; use plw ast search for occurrences"
+            ),
+            "candidates": [], "total_candidates": 0,
+        })
+        return entry
+    started = time.monotonic()
+    try:
+        search = _run_codesearch(
+            binary, root, ["--all", "--snip", "100000", base],
+            timeout_s, cache_dir, cache_dir_supported,
+        )
+    except EngineError as exc:
+        entry.update({
+            "status": "unavailable", "error": str(exc),
+            "candidates": [], "total_candidates": 0,
+        })
+        return entry
+    covered = {
+        (str(r.get("path")), r.get("line"))
+        for r in call_rows if isinstance(r, dict)
+    }
+    word = re.compile(
+        r"(?<![A-Za-z0-9_$])" + re.escape(base) + r"(?![A-Za-z0-9_$])"
+    )
+    definition = re.compile(
+        r"\b(?:func|function|fun|def|class|interface|struct|enum|trait|impl)\s+"
+        # Optional qualified receiver: `fun AppNavigator.pickModels(`
+        r"(?:[A-Za-z_$][\w$<>\[\], ]*\.)?"
+        + re.escape(base) + r"\b"
+    )
+    seen: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    definitions_excluded = 0
+    for hit in search.get("hits") or []:
+        if not isinstance(hit, dict):
+            continue
+        path = str(hit.get("path") or "")
+        start = hit.get("start")
+        snippet = hit.get("snippet")
+        if not path or not isinstance(start, int) or not isinstance(snippet, str):
+            continue
+        for offset, text in enumerate(snippet.split("\n")):
+            if not word.search(text):
+                continue
+            line_no = start + offset
+            key = (path, line_no)
+            if key in covered or key in seen:
+                continue
+            if definition.search(text):
+                definitions_excluded += 1
+                seen[key] = {}
+                continue
+            if re.search(re.escape(base) + r"\s*\(", text):
+                kind = "call_shaped"
+            elif "::" + base in text or re.search(
+                r"(?<![A-Za-z0-9_$])" + re.escape(base) + r"\s*[,)\]}]",
+                text,
+            ):
+                kind = "reference_shaped"
+            else:
+                kind = "mention"
+            seen[key] = {
+                "path": path, "line": line_no, "kind": kind,
+                "text": text.strip()[:200],
+                "verification": "unverified_candidate",
+            }
+    candidates = [c for c in seen.values() if c]
+    rank = {"call_shaped": 0, "reference_shaped": 1, "mention": 2}
+    candidates.sort(key=lambda c: (rank[c["kind"]], c["path"], c["line"]))
+    # Per-kind totals over ALL candidates (pre-cap), so a truncated
+    # list still states its composition — the shown slice alone
+    # would hide how many of each kind the cap cut.
+    counts_by_kind = {kind: 0 for kind in rank}
+    for cand in candidates:
+        counts_by_kind[cand["kind"]] += 1
+    entry.update({
+        "status": "checked",
+        "total_candidates": len(candidates),
+        "candidate_counts_by_kind": counts_by_kind,
+        "shown": min(len(candidates), GRAPH_MISS_CAP),
+        "cap": GRAPH_MISS_CAP,
+        "truncated": len(candidates) > GRAPH_MISS_CAP,
+        "definition_occurrences_excluded": definitions_excluded,
+        "definition_occurrences_excluded_note": GRAPH_MISS_DEFINITION_NOTE,
+        "candidates": candidates[:GRAPH_MISS_CAP],
+        "elapsed_ms": round((time.monotonic() - started) * 1000),
+    })
+    return entry
+
+
+def _attach_graph_miss(
+    out: Dict[str, Any], binary: Path, root: Path,
+    calls_by_name: Dict[str, List[Dict[str, Any]]], timeout_s: int,
+    engine: Dict[str, Any], enabled: bool = True,
+) -> None:
+    if not enabled:
+        # Opted out via --no-graph-miss: declare it in the answer
+        # rather than omitting graph_miss, so a reader never mistakes
+        # "not checked" for "checked, nothing missed".
+        out["graph_miss"] = {
+            "method": GRAPH_MISS_METHOD,
+            "status": "disabled",
+            "authority": (
+                "cross-check disabled by --no-graph-miss; name "
+                "occurrences were not checked against the callers "
+                "graph, so absence of candidates proves nothing"
+            ),
+            "by_name": {
+                name: {
+                    "name": name,
+                    "trailing_name": _callee_base(name),
+                    "status": "disabled",
+                    "reason": (
+                        "disabled by --no-graph-miss; occurrences "
+                        "not cross-checked"
+                    ),
+                    "candidates": [], "total_candidates": 0,
+                }
+                for name in calls_by_name
+            },
+        }
+        return
+    cache_dir = Path(str(engine["cache_dir"])) if engine.get("cache_dir") else None
+    out["graph_miss"] = {
+        "method": GRAPH_MISS_METHOD,
+        "authority": (
+            "candidates are name occurrences the structural callers "
+            "graph did not cover; unverified, not call edges — read "
+            "the cited line before claiming a use"
+        ),
+        "by_name": {
+            name: _graph_miss_for_name(
+                binary, root, name, rows, timeout_s,
+                cache_dir, bool(engine.get("cache_dir_supported")),
+            )
+            for name, rows in calls_by_name.items()
+        },
+    }
+
+
 def doctor_envelope(root: Path, explicit: Optional[str] = None, cache_dir: Optional[str] = None) -> Dict[str, Any]:
     """Availability envelope for `plw ast doctor`. Never raises."""
     status = doctor_status(explicit, root=root, cache_dir=cache_dir)
@@ -700,6 +903,7 @@ def run_query(
     timeout_s: int,
     limit: Optional[int] = None,
     cache_dir: Optional[str] = None,
+    graph_miss: bool = True,
 ) -> Dict[str, Any]:
     """One engine query end to end: engine check, then the structural call."""
     if limit is not None and limit < 0:
@@ -725,11 +929,19 @@ def run_query(
         binary, root, argv, timeout_s,
         Path(str(engine["cache_dir"])), bool(engine["cache_dir_supported"]),
     )
+    # Capture call rows before limit slicing: a sliced-out call row
+    # must not reappear as a graph-miss candidate.
+    call_rows = list(result.get("calls") or []) if mode == "callers" else []
     total, shown = _apply_limit(result, mode, limit)
     out = envelope(mode, root, query, engine, result)
     if total is not None:
         out["summary"]["total"] = total
         out["summary"]["shown"] = shown
+    if mode == "callers":
+        _attach_graph_miss(
+            out, binary, root, {query: call_rows}, timeout_s, engine,
+            enabled=graph_miss,
+        )
     return out
 
 
@@ -803,6 +1015,7 @@ def run_batch_query(
     timeout_s: int,
     cache_dir: Optional[str] = None,
     limit: Optional[int] = None,
+    graph_miss: bool = True,
 ) -> Dict[str, Any]:
     """Many engine queries in one scan (G8).
 
@@ -927,7 +1140,10 @@ def run_batch_query(
         if mode == "defs":
             merged["queries"] = []
             for name in names:
-                single = run_query(mode, root, name, binary, discovered_via, timeout_s, None, cache_dir)
+                # graph_miss=False: the batch attaches the cross-check
+                # once below; per-name singles would search twice
+                # (and must not search at all when opted out).
+                single = run_query(mode, root, name, binary, discovered_via, timeout_s, None, cache_dir, graph_miss=False)
                 hits = list(single["engine_result"].get("hits") or [])
                 grouped[name] = hits
                 merged["queries"].append(
@@ -936,13 +1152,22 @@ def run_batch_query(
             key = "calls" if mode == "callers" else "related"
             rows: List[Dict[str, Any]] = []
             for name in names:
-                single = run_query(mode, root, name, binary, discovered_via, timeout_s, None, cache_dir)
+                # graph_miss=False: the batch attaches the cross-check
+                # once below; per-name singles would search twice
+                # (and must not search at all when opted out).
+                single = run_query(mode, root, name, binary, discovered_via, timeout_s, None, cache_dir, graph_miss=False)
                 batch_rows = list(single["engine_result"].get(key) or [])
                 grouped[name] = batch_rows
                 rows.extend(batch_rows)
             merged[key] = rows
             merged["total"] = len(rows)
         result = merged
+    # Pre-limit grouped rows for the graph-miss cross-check (see
+    # run_query: sliced-out rows must not become candidates).
+    pre_limit_grouped = (
+        {name: list(rows) for name, rows in grouped.items()}
+        if mode == "callers" else {}
+    )
     total, shown = _apply_batch_limit(result, mode, grouped, limit)
     out = envelope(mode, root, names, engine, result)
     out["batch_mode"] = batch_mode
@@ -950,4 +1175,10 @@ def run_batch_query(
     out["summary"]["total"] = total if total is not None else sum(len(rows) for rows in grouped.values())
     if shown is not None:
         out["summary"]["shown"] = shown
+    if mode == "callers":
+        _attach_graph_miss(
+            out, binary, root,
+            {name: pre_limit_grouped.get(name, []) for name in names},
+            timeout_s, engine, enabled=graph_miss,
+        )
     return out
