@@ -24,6 +24,7 @@ Usage:
   plw brief <file> [root] [--json]
   plw impact <file> [root] [--json]
   plw outline <file> [root] [--json]
+  plw importers <file> [root] [--json]
   plw compact-output [--command CMD] [--kind KIND] [--budget N] [--lineage sha256:id] [--json]
   plw recover-output <sha256:id> [--lineage sha256:id] [--no-telemetry]
   plw attest-runtime <sha256:output-id> --exit-code N --command CMD --claim runtime_test_result|runtime_behavior [--root .] [--target file] [--truth-scope ID] [--json]
@@ -152,6 +153,7 @@ try:
         cmd_simplify,
         cmd_angular_anchors,
         cmd_topology,
+        cmd_importers,
         cmd_mermaid,
     )
     from core.cli.calibration_cmds import cmd_calibrate
@@ -265,6 +267,7 @@ def _build_cli_dispatch() -> Dict[str, Callable[[List[str]], int]]:
         (("chain", "task-chain", "task_chain", "pipeline"), cmd_chain),
         (("capability", "capabilities"), cmd_capability),
         (("skill", "skills"), cmd_skill),
+        (("importers",), cmd_importers),
         (("topology", "codebase-topology", "codebase_topology", "import-graph", "import_graph"), cmd_topology),
         (("mermaid", "mermaid-graph", "mermaid_graph", "diagram"), cmd_mermaid),
         (("resolve-target", "resolve_target", "target-resolve", "target_resolve"), cmd_resolve_target),

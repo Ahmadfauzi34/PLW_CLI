@@ -973,6 +973,186 @@ def query_impact(shared_graph: Dict[str, Any], target_file: str) -> Dict[str, An
     }
 
 
+def _import_tokens(src: str, target: str, scan_root: Any) -> List[str]:
+    """Specifier tokens for the evidence line, most specific first.
+
+    The relative specifier that resolves src -> target (`./b`,
+    `../lib/utils`, directory form for index/__init__/mod) beats the
+    root-relative path, which beats the basename; the bare stem is
+    last because common stems (index, utils) match unrelated lines.
+    """
+    tokens: List[str] = []
+
+    def add(tok: str) -> None:
+        tok = tok.replace(os.sep, "/")
+        if tok and tok not in tokens:
+            tokens.append(tok)
+
+    def add_path_forms(path: str) -> None:
+        add(path)
+        stem_path, ext = os.path.splitext(path)
+        if ext:
+            add(stem_path)
+        if os.path.basename(stem_path) in ("index", "__init__", "mod"):
+            parent = os.path.dirname(path)
+            if parent not in ("", ".", "./"):
+                add(parent)
+
+    try:
+        rel = os.path.relpath(target, os.path.dirname(src) or ".")
+    except ValueError:
+        rel = ""
+    if rel and not rel.startswith(".."):
+        rel = "./" + rel
+    if rel:
+        add_path_forms(rel)
+    if scan_root:
+        try:
+            add_path_forms(os.path.relpath(target, str(scan_root)))
+        except ValueError:
+            pass
+    add(os.path.basename(target))
+    add(os.path.splitext(os.path.basename(target))[0])
+    return tokens
+
+
+def _import_line(content: str, tokens: List[str]) -> Optional[int]:
+    """First line that plausibly carries the import of the target.
+
+    Heuristic evidence pointer only: the edge itself comes from the
+    graph, the line is where a reader verifies it — not full
+    precision. Tokens are tried most specific first (the specifier
+    resolving to the target before the bare stem); within a token,
+    import-shaped lines win over any line naming it.
+    """
+    lines = content.splitlines()
+    importish = ("import", "from", "require", "use ", "mod ", "include", "export")
+
+    def names(line: str, tok: str) -> bool:
+        # Boundary-aware: './utils' must not match './utils-helpers',
+        # stem 'utils' must not match 'myutils'.
+        start = 0
+        while True:
+            pos = line.find(tok, start)
+            if pos < 0:
+                return False
+            before = line[pos - 1] if pos else ""
+            after = line[pos + len(tok)] if pos + len(tok) < len(line) else ""
+            if not (before.isalnum() or before in "_-") and not (
+                after.isalnum() or after in "_-"
+            ):
+                return True
+            start = pos + 1
+
+    for tok in tokens:
+        if not tok:
+            continue
+        for idx, line in enumerate(lines, 1):
+            if names(line, tok) and any(k in line.lower() for k in importish):
+                return idx
+    for tok in tokens:
+        if not tok:
+            continue
+        for idx, line in enumerate(lines, 1):
+            if names(line, tok):
+                return idx
+    return None
+
+
+def query_importers(shared_graph: Dict[str, Any], target_file: str) -> Dict[str, Any]:
+    """Reverse file edges: who imports this file, certain vs ambiguous.
+
+    Certain importers come from the certain `edges` graph. Ambiguous
+    candidates (variant twins, dynamic-import basenames) are reported
+    separately with their resolution/reason labels — never merged into
+    the certain list, because their liveness is unproven.
+    """
+    requested_target = _normalize_path(target_file)
+    vertices = shared_graph.get("vertices", [])
+    target, candidates, resolution = _resolve_query_target(
+        requested_target,
+        set(vertices),
+        scan_root=shared_graph.get("scan_root"),
+    )
+    if target is None:
+        missing = _missing_query_target(
+            "target", requested_target, candidates, resolution,
+        )
+        missing.update({"importers": [], "ambiguous_importers": []})
+        return missing
+
+    file_map = shared_graph.get("file_map", {}) or {}
+    edge_natures = shared_graph.get("edge_natures", {}) or {}
+    detail_natures = {
+        (d.get("source"), d.get("target")): d.get("import_natures") or []
+        for d in shared_graph.get("edge_details", []) or []
+    }
+    scan_root = shared_graph.get("scan_root")
+
+    importers = []
+    for src, tgt in shared_graph.get("edges", []) or []:
+        if tgt != target:
+            continue
+        natures = sorted(set(detail_natures.get((src, tgt), []))) or [
+            edge_natures.get(f"{src} -> {tgt}", "runtime")
+        ]
+        importers.append({
+            "file": src,
+            "line": _import_line(
+                str(file_map.get(src, "")),
+                _import_tokens(src, target, scan_root),
+            ),
+            "line_evidence": "heuristic_pointer",
+            # Value+type (or any nature mix) to the same target is
+            # labeled mixed, never flattened to plain runtime.
+            "import_nature": natures[0] if len(natures) == 1 else "mixed",
+            "import_natures": natures,
+        })
+    importers.sort(key=lambda row: row["file"])
+
+    ambiguous = []
+    for edge in shared_graph.get("ambiguous_edges", []) or []:
+        if edge.get("target") != target:
+            continue
+        src = str(edge.get("source", ""))
+        raw = str(edge.get("raw_import", ""))
+        ambiguous.append({
+            "file": src,
+            "line": _import_line(
+                str(file_map.get(src, "")),
+                [raw, *_import_tokens(src, target, scan_root)],
+            ),
+            "line_evidence": "heuristic_pointer",
+            "resolution": edge.get("resolution"),
+            "reason": edge.get("reason"),
+            "raw_import": raw or None,
+            "candidates": edge.get("candidates", []),
+        })
+    ambiguous.sort(key=lambda row: (row["file"], str(row["resolution"])))
+
+    return {
+        "target": target,
+        "requested_target": requested_target,
+        "target_resolution": resolution,
+        "candidate_targets": [],
+        "exists": True,
+        "importers": importers,
+        "importer_count": len(importers),
+        "ambiguous_importers": ambiguous,
+        "ambiguous_importer_count": len(ambiguous),
+        "note": (
+            "certain importers are resolved static edges; ambiguous "
+            "importers are labeled candidates whose liveness is "
+            "unproven and which stay out of fan_in; line is a "
+            "heuristic evidence pointer (specifier-matched), not "
+            "full precision — the edge is the fact, the line is "
+            "where to verify it; schema_version 3.0.0-kernel is "
+            "the targeted-query family (impact/outline/brief), "
+            "5.0.0-kernel is the check observation surface"
+        ),
+    }
+
+
 # ============================================================
 # TARGETED QUERY: File Outline Extraction
 # ============================================================

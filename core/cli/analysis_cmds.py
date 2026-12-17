@@ -276,6 +276,12 @@ def _format_check_output(result: Dict[str, Any], as_json: bool = False) -> None:
                 s=(coverage.get("suppressions_applied") or {}).get("total", 0),
             )
         )
+    _type_only_sccs = summary.get("type_only_cyclic_sccs")
+    if _type_only_sccs:
+        print(
+            f"# Type-only SCCs: {_type_only_sccs} (import type cycles; "
+            "no runtime cycle, not a finding — detail: plw topology)"
+        )
     policy = summary.get("policy") or {}
     verdicts = policy.get("verdicts") or {}
     if policy.get("rules_declared"):

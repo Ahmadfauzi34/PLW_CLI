@@ -2737,6 +2737,10 @@ def _finalize_edge_metadata(
             "source": u,
             "target": v,
             "import_nature": edge_natures.get(f"{u} -> {v}", "runtime"),
+            # Every nature seen on this edge before aggregation, so a
+            # value+type importer is not flattened to plain runtime.
+            "import_natures": sorted(set(resolved_edge_natures.get((u, v), [])))
+            or [edge_natures.get(f"{u} -> {v}", "runtime")],
             "semantic_usages": sorted(set(resolved_edge_usages.get((u, v), []))),
         }
         for u, v in edges

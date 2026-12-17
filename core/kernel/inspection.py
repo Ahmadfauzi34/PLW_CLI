@@ -35,6 +35,7 @@ from core.kernel.runtime import (
     get_structural_analyzers,
     query_brief,
     query_impact,
+    query_importers,
     query_outline,
     steer_decoder,
 )
@@ -328,6 +329,25 @@ def kernel_analyze(
             int(coverage.get("files_failed", 0) or 0),
         ),
     }
+    # Type-only SCC count rides the summary (not a finding): check
+    # readers saw runtime cycles only and read type-only cycles as
+    # absent. Source is the manifold summary when it ran; otherwise
+    # the topology projection of the same graph.
+    _manifold_summary = (
+        (analyzer_output.get("results", {}).get("hott.manifold", {}) or {})
+        .get("summary", {})
+    )
+    if "type_only_cyclic_sccs" in _manifold_summary:
+        unified_summary["type_only_cyclic_sccs"] = int(
+            _manifold_summary["type_only_cyclic_sccs"] or 0
+        )
+    elif TARGET_TOPOLOGY_AVAILABLE:
+        unified_summary["type_only_cyclic_sccs"] = int(
+            build_target_topology_orientation(shared_graph)
+            .get("inventory", {})
+            .get("type_only_cyclic_sccs", 0)
+            or 0
+        )
     cal_graph = shared_graph.get("calibration")
     if isinstance(cal_graph, dict) and cal_graph.get("present"):
         cal_sup_total = sum(
@@ -802,6 +822,26 @@ def kernel_impact(
         "mode": "impact",
         "graph_cache": graph.get("cache", {}),
         "engine_lead_impact": engine_lead_impact,
+        **result,
+    }
+
+
+def kernel_importers(
+    scan_root: str,
+    target_file: str,
+) -> Dict[str, Any]:
+    """Reverse file edges via SharedGraph: who imports this file."""
+    if not SHARED_GRAPH_AVAILABLE or not TOPO_QUERIES_AVAILABLE:
+        return {"error": "required modules not available"}
+    root_error = _validate_scan_root(scan_root)
+    if root_error:
+        return root_error
+    graph = _build_kernel_graph(scan_root)
+    result = query_importers(graph, target_file)
+    return {
+        "schema_version": "3.0.0-kernel",
+        "mode": "importers",
+        "graph_cache": graph.get("cache", {}),
         **result,
     }
 

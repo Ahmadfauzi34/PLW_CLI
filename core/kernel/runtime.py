@@ -255,11 +255,11 @@ except ImportError:
 
 
 try:
-    from codebase.targeted_queries import query_impact, query_outline, query_brief
+    from codebase.targeted_queries import query_impact, query_importers, query_outline, query_brief
     TOPO_QUERIES_AVAILABLE = True
 except ImportError:
     try:
-        from topology_analyzers import query_impact, query_outline, query_brief
+        from topology_analyzers import query_impact, query_importers, query_outline, query_brief
         TOPO_QUERIES_AVAILABLE = True
     except ImportError:
         TOPO_QUERIES_AVAILABLE = False
