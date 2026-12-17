@@ -17,6 +17,8 @@ from language_semantics import (
     load_alias_rules as _load_alias_rules,
     normalize_path as _normalize_path,
     package_json_entrypoints as _package_json_entrypoints,
+    package_json_public_surface as _package_json_public_surface,
+    worker_url_imports as _worker_url_imports,
     parse_python_imports,
     pick_preferred_entrypoint as _pick_preferred_entrypoint,
     python_module_candidates,
@@ -116,6 +118,15 @@ def parse_imports_with_nature(content: str, file_path: str = "") -> List[Dict[st
                 "raw_import": raw_path,
                 "import_nature": nature,
                 "statement": stmt,
+            }
+        )
+
+    for specifier in _worker_url_imports(clean_content):
+        results.append(
+            {
+                "raw_import": specifier,
+                "import_nature": "runtime",
+                "statement": "new URL(..., import.meta.url)",
             }
         )
 
@@ -495,10 +506,18 @@ def scan_topology(
             else:
                 _, ck, cc = _pick_preferred_entrypoint((True, prev[0], prev[1]), (True, _kind, _conf))
                 pkg_entrypoints[_fp] = (ck, cc)
+    pkg_public_surface: Dict[str, str] = {}
+    for _root in roots:
+        for _fp, _reason in _package_json_public_surface(
+            _root, file_map, ignore_dirs=ignore_dirs
+        ).items():
+            pkg_public_surface.setdefault(_fp, _reason)
     for node in nodes:
         nid = node.get("id")
         if not nid:
             continue
+        if nid in pkg_public_surface:
+            node["public_surface"] = pkg_public_surface[nid]
         cur_ep = (
             bool(node.get("is_entrypoint")),
             str(node.get("entrypoint_kind") or "none"),
@@ -711,6 +730,7 @@ def scan_topology(
             node.get("fan_in", 0) == 0
             and not node.get("is_entrypoint")
             and not node.get("is_test")
+            and not node.get("public_surface")
         ):
             unreferenced_files.append(
                 {
@@ -772,6 +792,13 @@ def scan_topology(
             "skipped_files": skipped_files,
             "parse_warnings": parse_warnings,
             "unreferenced_files": unreferenced_files,
+            "public_surface_files": sorted(
+                node.get("id")
+                for node in nodes
+                if node.get("public_surface")
+                and node.get("fan_in", 0) == 0
+                and not node.get("is_entrypoint")
+            ),
         },
     }
     if include_tool_source:

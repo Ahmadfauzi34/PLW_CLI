@@ -517,10 +517,18 @@ def _observation_surface_summary(
     by_attention = {"strong": 0, "notable": 0, "none": 0}
     by_type: Dict[str, int] = {}
     inventory_count = 0
+    inventory_counts: Dict[str, int] = {}
     for result in analyzer_output.get("results", {}).values():
         if not isinstance(result, dict):
             continue
-        inventory_count += len(result.get("inventory") or [])
+        for item in result.get("inventory") or []:
+            inventory_count += 1
+            itype = (
+                str(item.get("type", "unknown"))
+                if isinstance(item, dict)
+                else "unknown"
+            )
+            inventory_counts[itype] = inventory_counts.get(itype, 0) + 1
         for finding in result.get("findings", []):
             level = _attention_level(finding)
             if level in by_attention:
@@ -535,6 +543,7 @@ def _observation_surface_summary(
                 "not comparable with earlier totals)"
             ),
             "inventory_count": inventory_count,
+            "inventory_counts": dict(sorted(inventory_counts.items())),
             "findings_by_attention": by_attention,
             "findings_by_type": dict(sorted(by_type.items())),
         },

@@ -137,6 +137,7 @@ _INVENTORY_TYPES = frozenset({
     "enclosed_voids",
     "boundary_without_public_api",
     "dependency_reach",
+    "public_surface",
 })
 
 

@@ -63,6 +63,8 @@ from language_semantics import (
     non_cyclic_rust_edges,
     normalize_path as _normalize_path,
     package_json_entrypoints as _package_json_entrypoints,
+    package_json_public_surface as _package_json_public_surface,
+    worker_url_imports as _worker_url_imports,
     parse_kotlin_imports as _parse_kotlin_imports,
     parse_python_imports,
     python_parse_failed as _python_parse_failed,
@@ -288,6 +290,20 @@ def parse_imports_with_nature(content: str, file_path: str = "") -> List[Dict[st
                 "statement": stmt,
                 "symbols": symbols,
                 "semantic_usages": usages,
+            }
+        )
+
+    # Worker idiom: new Worker(new URL('./x.worker', import.meta.url))
+    # is a certain reference to a sibling module (extension probing
+    # happens in the relative resolver, like ordinary imports).
+    for specifier in _worker_url_imports(clean_content):
+        results.append(
+            {
+                "raw_import": specifier,
+                "import_nature": "runtime",
+                "statement": "new URL(..., import.meta.url)",
+                "symbols": [],
+                "semantic_usages": [],
             }
         )
 
@@ -1419,6 +1435,11 @@ def _build_node_metadata_table(
         all_files_set,
         ignore_dirs=ignore_dirs,
     )
+    pkg_public_surface = _package_json_public_surface(
+        scan_root_norm,
+        all_files_set,
+        ignore_dirs=ignore_dirs,
+    )
 
     node_metadata: Dict[str, Dict[str, Any]] = {}
     for fp in all_files:
@@ -1475,6 +1496,11 @@ def _build_node_metadata_table(
             "entrypoint_confidence": ep_conf,
             "is_test": is_test_node,
         }
+        if fp in pkg_public_surface:
+            # Declared publish surface (package.json files[]): not an
+            # entrypoint, not an edge — stated so orphan reporting
+            # does not claim a publish-registered file is unreferenced.
+            meta_entry["public_surface"] = pkg_public_surface[fp]
         if cal_test_helper:
             meta_entry["is_test_helper"] = True
         if fp.endswith(".rs") and not is_test_node and _rust_has_inline_tests(content):
