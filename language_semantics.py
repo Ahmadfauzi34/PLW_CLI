@@ -26,11 +26,20 @@ KOTLIN_SOURCE_EXTENSIONS = (".kt",)
 # itself has no .rs files). Build scripts (build.rs) are ordinary source:
 # they live in the crate like any module, so they stay in.
 RUST_SOURCE_EXTENSIONS = (".rs",)
+# B1 (Graphify grill): shell scripts are a source class — real
+# entrypoints that reference each other (source/bash/exec/path call).
+# They join discovery/coverage like any source file; their edges are
+# `script_reference`, never imports, and an unreferenced executable or
+# shebang shell file is an entrypoint_candidate, not a proven
+# entrypoint and not a blind orphan. JSON/YAML config stays out
+# (separate grill: config is referenced, not code).
+SHELL_SOURCE_EXTENSIONS = (".sh", ".bash")
 SOURCE_EXTENSIONS = (
     JS_SOURCE_EXTENSIONS
     + PYTHON_SOURCE_EXTENSIONS
     + KOTLIN_SOURCE_EXTENSIONS
     + RUST_SOURCE_EXTENSIONS
+    + SHELL_SOURCE_EXTENSIONS
 )
 # Legacy alias retained for callers that still import EXPERIMENTAL_SOURCE_EXTENSIONS.
 EXPERIMENTAL_SOURCE_EXTENSIONS = SOURCE_EXTENSIONS
@@ -111,6 +120,8 @@ def source_language(path: str) -> str:
         return "kotlin"
     if p.endswith(RUST_SOURCE_EXTENSIONS):
         return "rust"
+    if p.endswith(SHELL_SOURCE_EXTENSIONS):
+        return "shell"
     return "javascript"
 
 
@@ -251,6 +262,11 @@ def candidate_targets(resolved_base: str, language: str = "javascript") -> List[
         # Kotlin has no barrel/index files: only <base>.kt (K5).
         if not resolved_base.endswith(KOTLIN_RESOLUTION_EXTENSIONS):
             add(resolved_base + ".kt")
+        return candidates
+
+    if language == "shell":
+        # Script references name the file literally; no extension
+        # probing (an extensionless sourced lib is not a graph node).
         return candidates
 
     if not any(resolved_base.endswith(ext) for ext in JS_RESOLUTION_EXTENSIONS):
@@ -2464,6 +2480,294 @@ def dynamic_import_basenames(content: str) -> List[str]:
     return [lit for lit, _ in dynamic_import_basename_refs(content)]
 
 
+_SHELL_INTERPRETERS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash"})
+_SHELL_WRAPPERS = frozenset(
+    {"exec", "command", "builtin", "sudo", "env", "time", "nice", "nohup"}
+)
+_SHELL_KEYWORDS = frozenset(
+    {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "}",
+     "case", "esac", "for", "select", "function"}
+)
+_SHELL_ASSIGNMENT_REGEX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _shell_lex(content: str) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """Tokenize shell into (value, kind) plus substitution bodies.
+
+    kind is ``word``, ``op`` (segment separator / redirection), or
+    ``newline``. Comments are dropped (``#`` only at token start,
+    outside quotes — ``a#b`` is a word). Quoted text stays one word
+    with quotes removed, so ``echo "bash ./x.sh"`` is an echo with a
+    string argument, never a reference. ``$(...)`` and backtick
+    bodies are collected for recursive parsing and kept raw inside
+    their word, so ``"$DIR/lib.sh"`` reads as one dynamic path.
+    """
+    tokens: List[Tuple[str, str]] = []
+    substitutions: List[str] = []
+    i, n = 0, len(content)
+    word: List[str] = []
+
+    def flush() -> None:
+        if word:
+            tokens.append(("".join(word), "word"))
+            word.clear()
+
+    while i < n:
+        ch = content[i]
+        if ch in " \t\r":
+            flush()
+            i += 1
+        elif ch == "\n":
+            flush()
+            tokens.append(("\n", "newline"))
+            i += 1
+        elif ch == "#" and not word:
+            while i < n and content[i] != "\n":
+                i += 1
+        elif ch == "'":
+            i += 1
+            while i < n and content[i] != "'":
+                word.append(content[i])
+                i += 1
+            i += 1  # closing quote (or EOF)
+        elif ch == '"':
+            i += 1
+            while i < n and content[i] != '"':
+                if content[i] == "\\" and i + 1 < n and content[i + 1] in '$`"\\\n':
+                    if content[i + 1] != "\n":
+                        word.append(content[i + 1])
+                    i += 2
+                elif content[i] == "$" and i + 1 < n and content[i + 1] == "(":
+                    body, i = _shell_consume_substitution(content, i)
+                    word.append("$(" + body + ")")
+                    substitutions.append(body)
+                elif content[i] == "`":
+                    body, i = _shell_consume_backtick(content, i)
+                    word.append("`" + body + "`")
+                    substitutions.append(body)
+                else:
+                    word.append(content[i])
+                    i += 1
+            i += 1
+        elif ch == "\\" and i + 1 < n:
+            if content[i + 1] != "\n":
+                word.append(content[i + 1])
+            i += 2
+        elif ch == "$" and i + 1 < n and content[i + 1] == "(":
+            body, i = _shell_consume_substitution(content, i)
+            word.append("$(" + body + ")")
+            substitutions.append(body)
+        elif ch == "`":
+            body, i = _shell_consume_backtick(content, i)
+            word.append("`" + body + "`")
+            substitutions.append(body)
+        elif ch in ";&|()<>":
+            flush()
+            op = ch
+            i += 1
+            while i < n and content[i] in "&|<>":
+                op += content[i]
+                i += 1
+            tokens.append((op, "op"))
+        else:
+            word.append(ch)
+            i += 1
+    flush()
+    return tokens, substitutions
+
+
+def _shell_consume_substitution(content: str, i: int) -> Tuple[str, int]:
+    """Consume ``$(...)`` at *i*; return (inner body, index past ``)``)."""
+    depth = 0
+    start = i + 2
+    i += 1  # at '('
+    n = len(content)
+    while i < n:
+        ch = content[i]
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < n and content[i] != quote:
+                i += 2 if content[i] == "\\" and quote == '"' else 1
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return content[start:i], i + 1
+        i += 1
+    return content[start:], n
+
+
+def _shell_consume_backtick(content: str, i: int) -> Tuple[str, int]:
+    end = content.find("`", i + 1)
+    if end == -1:
+        return content[i + 1:], len(content)
+    return content[i + 1:end], end + 1
+
+
+def _shell_path_item(path: str, statement: str) -> Optional[Dict[str, Any]]:
+    """Classify one command-position path token as a reference item.
+
+    A literal relative path ending in a shell extension is a certain
+    ``script_reference``. A path with a computed directory
+    (``$DIR/lib.sh``, ``$(dirname "$0")/lib.sh``, globs, ``~``) but a
+    literal shell basename is a dynamic candidate: the basename is
+    proven, which same-named file runs is not. Absolute paths are
+    external; a fully computed name (``bash "$SCRIPT"``) proves
+    nothing and records nothing.
+    """
+    if not path or path.startswith("/"):
+        return None
+    basename = path.rsplit("/", 1)[-1]
+    if not basename.lower().endswith(SHELL_SOURCE_EXTENSIONS):
+        return None
+    if any(c in path for c in "$`*?") or path.startswith("~"):
+        if any(c in basename for c in "$`*?"):
+            return None
+        return {
+            "raw_import": basename,
+            "import_nature": "script_reference",
+            "language": "shell",
+            "statement": statement,
+            "shell_dynamic_basename": basename,
+            "symbols": [],
+            "semantic_usages": [],
+        }
+    return {
+        "raw_import": path,
+        "import_nature": "script_reference",
+        "language": "shell",
+        "statement": statement,
+        "symbols": [],
+        "semantic_usages": [],
+    }
+
+
+def parse_shell_references(content: str, _depth: int = 0) -> List[Dict[str, Any]]:
+    """Script references from shell command position only.
+
+    ``source``/``.``, an interpreter invocation (``bash x.sh``,
+    flags skipped, ``-c`` bodies parsed recursively), wrappers
+    (``exec``/``sudo``/``env``/…), and direct path invocation
+    (``./x.sh``) are references. The same text in a comment, a
+    string argument (``echo "./x.sh"``), or an assignment
+    (``X=./x.sh``) is not — only command position counts. Declared
+    limits: extensionless sourced libs are not graph nodes, heredoc
+    bodies are not blanked, and a fully computed script name records
+    nothing.
+    """
+    if _depth > 3 or not content:
+        return []
+    tokens, substitutions = _shell_lex(content)
+    items: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str, bool]] = set()
+
+    def add(item: Optional[Dict[str, Any]]) -> None:
+        if item is None:
+            return
+        key = (
+            item["statement"],
+            item["raw_import"],
+            "shell_dynamic_basename" in item,
+        )
+        if key not in seen:
+            seen.add(key)
+            items.append(item)
+
+    segments: List[List[str]] = [[]]
+    skip_next = False
+    for value, kind in tokens:
+        if kind == "newline" or (kind == "op" and value not in (">", ">>", "<", "<<", ">&", "<&")):
+            segments.append([])
+            skip_next = False
+        elif kind == "op":
+            skip_next = True  # redirection target is not a command
+        elif skip_next:
+            skip_next = False
+        else:
+            segments[-1].append(value)
+
+    for segment in segments:
+        words = list(segment)
+        while words and (
+            words[0] in _SHELL_KEYWORDS
+            or _SHELL_ASSIGNMENT_REGEX.match(words[0])
+        ):
+            words.pop(0)
+        while words and os.path.basename(words[0]) in _SHELL_WRAPPERS:
+            words.pop(0)
+            while words and (
+                words[0].startswith("-")
+                or _SHELL_ASSIGNMENT_REGEX.match(words[0])
+            ):
+                flag = words.pop(0)
+                if flag in ("-u", "-g") and words:
+                    words.pop(0)
+            while words and words[0] in _SHELL_KEYWORDS:
+                words.pop(0)
+        if not words:
+            continue
+        command = words[0]
+        base = os.path.basename(command)
+        args = words[1:]
+        if base in ("source", "."):
+            target = next((a for a in args if not a.startswith("-")), None)
+            if target:
+                add(_shell_path_item(target, "source"))
+        elif base in _SHELL_INTERPRETERS:
+            idx = 0
+            while idx < len(args):
+                arg = args[idx]
+                if arg == "-c" and idx + 1 < len(args):
+                    for sub in parse_shell_references(args[idx + 1], _depth + 1):
+                        add(sub)
+                    break
+                if arg.startswith("-"):
+                    idx += 1
+                    continue
+                add(_shell_path_item(arg, "interpreter"))
+                break
+        elif "/" in command:
+            add(_shell_path_item(command, "path_call"))
+        elif command.lower().endswith(SHELL_SOURCE_EXTENSIONS):
+            # Bare name invocation resolves through PATH, not the
+            # repo: candidate only, never a certain edge.
+            item = _shell_path_item(command, "path_call")
+            if item is not None and "shell_dynamic_basename" not in item:
+                item = dict(item)
+                item["shell_dynamic_basename"] = command
+            add(item)
+
+    for body in substitutions:
+        for sub in parse_shell_references(body, _depth + 1):
+            add(sub)
+    return items
+
+
+def shell_entrypoint_candidate(content: str, executable: bool) -> Optional[str]:
+    """Declared shell-entrypoint signal, or None.
+
+    A shell shebang and/or the executable bit say the file is meant
+    to be run directly — weaker than a declared entrypoint
+    (package.json bin, calibration), so callers report a
+    *candidate*. Neither signal means an unreferenced shell file
+    stays an honest orphan.
+    """
+    first_line = content.split("\n", 1)[0].strip() if content else ""
+    shebang = bool(
+        re.match(r"^#!\s*(?:/usr/bin/env\s+(?:-\S+\s+)*|/\S+/)", first_line)
+        and re.search(r"\b(?:sh|bash|zsh|dash|ksh|ash)\b", first_line)
+    )
+    if shebang and executable:
+        return "shell_shebang_executable"
+    if shebang:
+        return "shell_shebang"
+    if executable:
+        return "shell_executable"
+    return None
+
+
 def _mask_js_strings_and_comments(content: str) -> str:
     """Blank string/comment contents, keep code and positions."""
     clean = _blank_js_comments(content)
@@ -2760,6 +3064,7 @@ __all__ = [
     "PYTHON_SOURCE_EXTENSIONS",
     "RUST_SOURCE_EXTENSIONS",
     "RUST_STDLIB_CRATES",
+    "SHELL_SOURCE_EXTENSIONS",
     "SOURCE_EXTENSIONS",
     "EXPERIMENTAL_SOURCE_EXTENSIONS",
     "android_manifest_entrypoints",
@@ -2798,6 +3103,8 @@ __all__ = [
     "kotlin_top_level_names",
     "parse_kotlin_imports",
     "parse_rust_imports",
+    "parse_shell_references",
+    "shell_entrypoint_candidate",
     "python_module_candidates",
     "resolve_relative_import_path",
     "rust_cargo_bin_exe_refs",

@@ -52,10 +52,12 @@ except ImportError:
     )
 
 
-CACHE_SCHEMA_VERSION = "shared-graph-cache-v2"
+# v3: shell source class joins discovery (B1) — caches written
+# without .sh/.bash vertices must not be read as complete.
+CACHE_SCHEMA_VERSION = "shared-graph-cache-v3"
 LEGACY_CACHE_SCHEMA_VERSIONS = ("shared-graph-cache-v1",)
-STABLE_PARSER_VERSION = f"imports-v2-python+shared-graph-{SHARED_GRAPH_SCHEMA_VERSION}"
-EXPERIMENTAL_PARSER_VERSION = f"imports-v2-python-selfhost+shared-graph-{SHARED_GRAPH_SCHEMA_VERSION}"
+STABLE_PARSER_VERSION = f"imports-v3-shell+shared-graph-{SHARED_GRAPH_SCHEMA_VERSION}"
+EXPERIMENTAL_PARSER_VERSION = f"imports-v3-shell-selfhost+shared-graph-{SHARED_GRAPH_SCHEMA_VERSION}"
 PARSER_VERSION = STABLE_PARSER_VERSION
 CACHE_MODES = ("auto", "refresh", "off")
 

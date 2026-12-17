@@ -635,11 +635,24 @@ def analyze_test_reachability(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
         components.append(sorted(component))
 
     testless_components: List[Dict[str, Any]] = []
+    shell_only_testless_excluded = 0
     for component in sorted(components, key=lambda item: item[0] if item else ""):
         component_tests = sorted(set(component) & test_set)
         component_sources = sorted(set(component) & production_set)
         component_inline_tests = sorted(set(component_sources) & inline_tested_sources)
         if component_sources and not component_tests and not component_inline_tests:
+            # Pure-shell islands are excluded: scripts are invoked by
+            # CI/Makefile/operators, not imported by tests, so "no test
+            # import path" carries no signal for them (OOPBoT corpus:
+            # 10/10 shell islands were singletons already readable as
+            # entrypoint_candidate/orphan rows). The exclusion is
+            # counted, never silent. Mixed shell+code islands stay.
+            if all(
+                f.lower().endswith((".sh", ".bash"))
+                for f in component_sources
+            ):
+                shell_only_testless_excluded += 1
+                continue
             component_data = {
                 "component_id": f"testless_{len(testless_components) + 1}",
                 "source_files": component_sources,
@@ -704,6 +717,11 @@ def analyze_test_reachability(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
             "edge_semantics": "resolved relative import",
             "direction": "test or source file to imported dependency",
             "not_runtime_coverage": True,
+            "shell_only_components": (
+                "excluded from testless_components (scripts are invoked, "
+                "not test-imported); counted in "
+                "summary.shell_only_testless_components_excluded"
+            ),
             "interpretation": (
                 "Reachability is structural evidence for LLM context and must not "
                 "be reported as executed statements or branch coverage."
@@ -723,6 +741,9 @@ def analyze_test_reachability(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
             "statically_unreachable_files": len(unreachable_sources),
             "static_test_reachability_ratio": ratio,
             "testless_component_count": len(testless_components),
+            "shell_only_testless_components_excluded": (
+                shell_only_testless_excluded
+            ),
             "high_influence_without_test_path": sum(
                 1 for item in findings
                 if item.get("type") == "high_influence_without_test_path"

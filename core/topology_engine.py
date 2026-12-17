@@ -93,6 +93,8 @@ FILE_LANGUAGE_BY_EXTENSION = {
     ".cts": "typescript",
     ".tsx": "tsx",
     ".kt": "kotlin",
+    ".sh": "shell",
+    ".bash": "shell",
 }
 
 # Common stdlib / collection / UI primitive identifiers that cause high-fan-out
