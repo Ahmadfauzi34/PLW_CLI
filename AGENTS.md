@@ -2,11 +2,12 @@
 
 PLW is a standalone codebase reference machine for software agents.
 
-For an unfamiliar target repository, do not begin by guessing a PLW command from task wording. Use the target-first entrypoint:
+Start with `plw doctor [root]`; then branch by question — map questions go to `plw topology`/`plw ast`, code-change tasks go to `plw agent orient --task TASK`.
 
 ```bash
 plw doctor /path/to/repo
-plw agent orient /path/to/repo --task "<task>" --json
+plw topology /path/to/repo --json          # map question
+plw agent orient /path/to/repo --task "<task>" --json   # code-change task
 ```
 
 In doctor output, `ready` covers the portable interface and target root;
@@ -14,6 +15,11 @@ In doctor output, `ready` covers the portable interface and target root;
 In `plw work`, `work_status: ready` describes the reference pack only. The
 `readiness.action` and `readiness.task_postcondition` fields must be read before
 any action or outcome claim. `plw --version` reports the embedded build version.
+Before calling a repo clean from `plw check`, read
+`unified_summary.coverage` (discovered = analyzed + excluded + failed);
+`public_surface`/`entrypoint_candidate` inventory rows are neither
+orphans nor proven entrypoints. Command detail lives in
+`plw <command> --help`; `plw --help` is only the map.
 
 The orientation order is:
 
@@ -33,16 +39,9 @@ plw skill show <command> --json
 ```
 
 For an Angular UI question without a browser snapshot, use `plw ui static
-"<visible text or control>" /path/to/repo --json`. A source match establishes
-only a template declaration; inspect `decision`, `unresolved_templates`, and
-`authority` before claiming an element rendered or a layout issue exists.
-`plw capability describe ui-static --json` and `plw skill show ui-static --json`
-expose its self-contained contract.
-`plw agent orient` also emits `ui_source_handoff` when an Angular component is
-present. An ambiguous match has no target hint; narrow it with
-`--ui-selector <grounded-selector>`, inspect `next_ui_static_argv`, then pass the
-verified `source_target_hint.component_file` explicitly to `plw work`. The
-handoff is a source declaration hint and does not change graph target resolution.
+"<visible text or control>" /path/to/repo --json`; a source match is only a
+template declaration. Detail: `plw capability describe ui-static --json`
+and `plw skill show ui-static --json`.
 
 Authority boundaries are strict:
 
@@ -51,6 +50,7 @@ candidate ≠ patch
 topology ≠ causality
 geometry ≠ behavior
 runtime reproduction ≠ root-cause proof
+fix verified in one scenario ≠ global regression proof
 orientation ≠ execution authority
 ```
 

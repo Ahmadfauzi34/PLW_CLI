@@ -419,13 +419,22 @@ class SuppressionStaleGuardTests(unittest.TestCase):
         # The known-but-not-run guard hides perf.* suppression
         # staleness from a default check forever; help must say
         # where it does surface instead of leaving it silent.
-        from core.cli.help_text import PLW_CLI_HELP_TEXT
+        # Home is now the subcommand help (calibrate/check), not the
+        # top-level map (help teaching-surface refactor).
+        import io
+        from contextlib import redirect_stdout
 
-        self.assertIn("plw calibrate status (file level)", PLW_CLI_HELP_TEXT)
-        self.assertIn("--include-perf", PLW_CLI_HELP_TEXT)
-        self.assertIn(
-            "never judges their staleness", PLW_CLI_HELP_TEXT
-        )
+        import plw_cli
+
+        for cmd in (plw_cli.cmd_calibrate, plw_cli.cmd_check):
+            buf = io.StringIO()
+            with redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                cmd(["--help"])
+            self.assertEqual(ctx.exception.code, 0)
+            text = " ".join(buf.getvalue().split())
+            self.assertIn("plw calibrate status (file level)", text)
+            self.assertIn("--include-perf", text)
+            self.assertIn("never judges their staleness", text)
 
 
 if __name__ == "__main__":

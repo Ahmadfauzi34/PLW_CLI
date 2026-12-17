@@ -321,7 +321,10 @@ def _print_portable_result(result: Dict[str, Any], *, as_json: bool, title: str)
         print("# Chromium: " + (str(browser.get("executable")) if browser.get("available") else "optional / not found"))
         engine = ((result.get("runtime") or {}).get("codesearch_engine") or {})
         print("# Tree-sitter engine: " + (str(engine.get("binary")) + " schema=" + str(engine.get("schema")) if engine.get("available") else "not found (optional for PLW itself; required for structural questions)"))
-        print("# First contact: " + str((result.get("agent") or {}).get("first_contact")))
+        if result.get("ready"):
+            print("# Next: map questions -> plw topology / plw ast; code-change tasks -> plw agent orient <root> --task <task> --json")
+        else:
+            print("# Next: fix the FAIL checks above (target root first), then rerun plw doctor; orientation on an unready root proves nothing")
         return code
     if "capabilities" in result:
         print("# Capabilities: " + str(result.get("capability_count", 0)))

@@ -85,7 +85,18 @@ def _discover_rel_paths(root: str, config: Optional[Dict[str, Any]]) -> List[str
 
 def cmd_calibrate(args: List[str]) -> int:
     """Manage project-scoped `.plw/calibration.json` minor conventions cleanly and fail-closed."""
-    parser = _PlwArgumentParser(prog="plw calibrate")
+    parser = _PlwArgumentParser(
+        prog="plw calibrate",
+        description="Project calibration in .plw/calibration.json: declared "
+                    "entrypoints, test helpers, aliases, ignore_dirs, bounded "
+                    "suppressions, and policy_rules (the only verdict source). "
+                    "Fail-closed: invalid calibration is an error, not silence.",
+        epilog="status audits stale rules (matching zero files); --fail-on-stale "
+               "exits 2 for CI. Stale perf.* suppressions surface here at file "
+               "level — plw calibrate status (file level) — or via plw check "
+               "--include-perf at match level; a default check never judges "
+               "their staleness. Example: plw calibrate status . --json",
+    )
     parser.add_argument("operation", nargs="?", default="status")
     parser.add_argument("root", nargs="?", default=".")
     parser.add_argument("--root", default=None, dest="root_flag")

@@ -522,8 +522,12 @@ def doctor(root: str = ".") -> Dict[str, Any]:
             "accountability_provenance": _accountability_provenance_status(),
         },
         "agent": {
-            "first_contact": "plw agent orient <root> --task <task> --json",
+            "first_contact": "plw doctor <root> --json",
+            "map_question_first_contact": "plw topology <root> --json",
+            # One-release alias for the pre-canonical key name; remove
+            # after consumers migrate to map_question_first_contact.
             "direct_structural_first_contact": "plw topology <root> --json",
+            "code_change_task_first_contact": "plw agent orient <root> --task <task> --json",
             "capability_discovery": "plw capability list --json",
             "skill_discovery": "plw skill list --json",
         },

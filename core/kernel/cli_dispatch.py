@@ -951,7 +951,7 @@ def main() -> None:
             f"Unknown mode: '{mode}'.",
             valid_modes=sorted(valid_modes),
             suggested_fix=(
-                "Use work for an ordinary agent task, or choose an explicit mode: analyze, context, synthesize, "
+                "Run `plw --help` for the command map. Kernel modes: use work for an ordinary agent task, or choose an explicit mode: analyze, context, synthesize, "
                 "steer, impact, outline, brief, cache, memory_recall, memory_store, xanalyze, xsteer, xcontext."
             ),
         ))

@@ -263,6 +263,19 @@ def _format_check_output(result: Dict[str, Any], as_json: bool = False) -> None:
     if summary.get("calibration_present"):
         obs_line += f" | Calibrated suppressed: {summary.get('calibrated_suppressed_count', 0)}"
     print(obs_line)
+    coverage = summary.get("coverage") or {}
+    if coverage.get("accounting_available"):
+        print(
+            "# Coverage: discovered {d} = analyzed {a} + excluded {e} + failed {f}"
+            " | analyzers not run: {n} | suppressions applied: {s}".format(
+                d=coverage.get("files_discovered", "?"),
+                a=coverage.get("files_analyzed", "?"),
+                e=coverage.get("files_excluded", "?"),
+                f=coverage.get("files_failed", "?"),
+                n=len(coverage.get("analyzers_not_run") or []),
+                s=(coverage.get("suppressions_applied") or {}).get("total", 0),
+            )
+        )
     policy = summary.get("policy") or {}
     verdicts = policy.get("verdicts") or {}
     if policy.get("rules_declared"):
@@ -764,20 +777,38 @@ def _apply_baseline_delta(res: Dict[str, Any], baseline_path: str) -> None:
 
 
 def cmd_check(args: List[str]) -> int:
-    parser = _PlwArgumentParser(prog="plw check")
-    parser.add_argument("root", nargs="?", default=".")
-    parser.add_argument("--root", default=None, dest="root_flag")
-    parser.add_argument("--analyzers", default=None)
+    parser = _PlwArgumentParser(
+        prog="plw check",
+        description="Structural observation map (topo.* + hott.* by default). "
+                    "No built-in severity or verdict: verdicts come only from "
+                    "project policy_rules in .plw/calibration.json. Attention "
+                    "'notable' is the normal state, not a work queue; 'strong' "
+                    "means a declared combination/policy/delta rule fired.",
+        epilog="Read unified_summary.coverage before calling a repo clean: "
+               "files_discovered = analyzed + excluded + failed, plus "
+               "analyzers_not_run and suppressions_applied. Inventory classes "
+               "public_surface (publish-declared, no in-repo importer) and "
+               "entrypoint_candidate (CLI-shaped, unproven) are neither "
+               "orphans nor proven entrypoints; ambiguous dynamic-import "
+               "candidates stay potential_unproven. Stale suppressions for "
+               "analyzers that did not run (opt-in perf.* by default) surface "
+               "only via plw calibrate status (file level) or plw check "
+               "--include-perf; a default check never judges their staleness. "
+               "Example: plw check . --json",
+    )
+    parser.add_argument("root", nargs="?", default=".", help="target repo root (default: .)")
+    parser.add_argument("--root", default=None, dest="root_flag", help="explicit root; wins over positional")
+    parser.add_argument("--analyzers", default=None, help="comma-separated analyzer names (default: structural set)")
     parser.add_argument(
         "--include-perf",
         action="store_true",
         dest="include_perf",
         help="Opt in to perf.* coding-pattern heuristics (excluded from default structural check)",
     )
-    parser.add_argument("--cache-mode", default=None)
-    parser.add_argument("--limit", type=int, default=None)
-    parser.add_argument("--target", "--targets", "--file", "--files", action="append", default=[], dest="target_filters")
-    parser.add_argument("--all", action="store_true", dest="all_findings")
+    parser.add_argument("--cache-mode", default=None, help="graph cache mode (auto/refresh/off)")
+    parser.add_argument("--limit", type=int, default=None, help="cap findings shown (default: bounded; --all for every finding)")
+    parser.add_argument("--target", "--targets", "--file", "--files", action="append", default=[], dest="target_filters", help="only findings touching these files")
+    parser.add_argument("--all", action="store_true", dest="all_findings", help="show every finding")
     parser.add_argument(
         "--fail-on-policy", action="store_true", dest="fail_on_policy",
         help="Exit 2 when a project-declared policy rule verdict is fail "
@@ -789,8 +820,8 @@ def cmd_check(args: List[str]) -> int:
         help="Previous `plw check --json` output file; observations new "
              "vs baseline rise to strong attention (delta).",
     )
-    parser.add_argument("--compact", action="store_true", dest="compact")
-    parser.add_argument("--json", action="store_true", dest="as_json")
+    parser.add_argument("--compact", action="store_true", dest="compact", help="smaller findings cap for agent context")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="machine-readable envelope (coverage, inventory, policy)")
     opts = _parse_cli_args(parser, args)
     root = opts.root_flag or opts.root or "."
     analyzers = opts.analyzers.split(",") if opts.analyzers else None

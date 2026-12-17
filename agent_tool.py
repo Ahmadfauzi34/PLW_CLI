@@ -264,11 +264,20 @@ def _capabilities() -> Dict[str, Any]:
             "reason": "task work shares one graph across target orientation, target resolution, context, target briefs, proof gate, and predictive semantics",
         },
         "first_contact_entrypoint": {
+            "canonical_first_step": "plw doctor <root> --json first (readiness gate); then branch by question",
+            "map_question": {
+                "mode": "topology",
+                "reason": "map questions go to topology/ast after doctor reports ready",
+            },
+            "code_change_task": {
+                "mode": "work",
+                "reason": "code-change tasks go to agent orient (mode=work shares its graph) after doctor reports ready",
+            },
             "mode": "topology",
-            "reason": "map the unfamiliar target repository before selecting a specialized capability",
+            "reason": "doctor first, then branch: map questions to topology/ast, code-change tasks to agent orient",
         },
         "semantic_bootstrap": {
-            "first_contact_path": "topology maps the target repository; resolve-target grounds the task to graph nodes; evidence-needs derives unsupported claims; capability-match projects candidate information sources from those evidence classes",
+            "first_contact_path": "plw doctor <root> --json is the readiness gate; then branch — map questions: topology maps the target repository; code-change tasks: agent orient / work, where resolve-target grounds the task to graph nodes; evidence-needs derives unsupported claims; capability-match projects candidate information sources from those evidence classes",
             "default_path": "work returns agent_decision_frame first, then target_orientation + target_resolution + evidence_need_derivation + capability_selection + semantic_orientation + skill_handoff",
             "decision_frame_rule": "use agent_decision_frame.action_readiness and task_postcondition_status; legacy work_status only describes reference-pack readiness",
             "required_read_rule": "if skill_handoff.required_read=true, the critical skill contract is attached inline; read the full skill_path when detailed workflow rules are needed",
@@ -621,6 +630,16 @@ def invoke(request: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def main() -> int:
+    if any(arg in ("-h", "--help", "help") for arg in sys.argv[1:]):
+        print(
+            "agent_tool.py — JSON tool-call adapter; reads one JSON request "
+            "object from stdin and prints one JSON result.\n"
+            "It takes no CLI arguments: pipe a request, e.g. "
+            "echo '{\"mode\": \"work\", \"task\": \"...\", \"root\": \".\"}' | "
+            "python3 agent_tool.py\n"
+            "For interactive use prefer the plw CLI: plw --help"
+        )
+        return 0
     try:
         request = json.load(sys.stdin)
     except json.JSONDecodeError as exc:

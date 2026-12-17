@@ -65,7 +65,18 @@ def cmd_ast(args: List[str]) -> int:
     directory, in which case it is the root; --root DIR is always
     explicit.
     """
-    parser = _PlwArgumentParser(prog="plw ast", epilog="Argument order: two positionals are always root-first (root, then query); a single positional is the query unless it names a directory, in which case it is the root; --root DIR is always explicit.")
+    parser = _PlwArgumentParser(
+        prog="plw ast",
+        description="Symbol questions via the tree-sitter engine: defs (where "
+                    "defined), callers (who calls it), related, search. Callers "
+                    "are name-based leads, not proof — read the cited file "
+                    "before claiming a call. Missing engine fails closed (exit 3).",
+        epilog="Argument order: two positionals are always root-first (root, then "
+               "query); a single positional is the query unless it names a "
+               "directory, in which case it is the root; --root DIR is always "
+               "explicit. Examples: plw ast defs . Greet --json; "
+               "plw ast callers . Greet --json; plw ast doctor . --json",
+    )
     parser.add_argument(
         "operation",
         choices=(

@@ -297,10 +297,19 @@ def cmd_candidate(args: List[str]) -> int:
 
 def cmd_doctor(args: List[str]) -> int:
     """Verify standalone portable-agent readiness without touching target source."""
-    parser = _PlwArgumentParser(prog="plw doctor")
-    parser.add_argument("root", nargs="?", default=".")
-    parser.add_argument("--root", default=None, dest="root_flag")
-    parser.add_argument("--json", action="store_true", dest="as_json")
+    parser = _PlwArgumentParser(
+        prog="plw doctor",
+        description="Readiness gate — run first on any target repo. Verifies the "
+                    "portable interface, target root, embedded skills, calibration, "
+                    "and tree-sitter engine without touching target source.",
+        epilog="Read output: READY covers interface+root; 'Stable topology' is a "
+               "separate source-support check. Doctor grants no authority. "
+               "Next: map questions -> plw topology / plw ast; code-change "
+               "tasks -> plw agent orient --task TASK. Example: plw doctor . --json",
+    )
+    parser.add_argument("root", nargs="?", default=".", help="target repo root (default: .)")
+    parser.add_argument("--root", default=None, dest="root_flag", help="explicit root; wins over positional")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="machine-readable envelope")
     opts = _parse_cli_args(parser, args)
     opts.root = opts.root_flag if opts.root_flag is not None else opts.root
     result = portable_doctor(opts.root)
@@ -400,13 +409,24 @@ def cmd_chain(args: List[str]) -> int:
 
 def cmd_agent(args: List[str]) -> int:
     """Official target-first portable-agent orientation and pipeline chain entrypoint."""
-    parser = _PlwArgumentParser(prog="plw agent")
-    parser.add_argument("operation", choices=("orient", "chain"))
-    parser.add_argument("root", nargs="?", default=".")
-    parser.add_argument("task_pos", nargs="?", default=None)
-    parser.add_argument("--root", default=None, dest="root_flag")
-    parser.add_argument("--task", default=None)
-    parser.add_argument("--target", action="append", default=[])
+    parser = _PlwArgumentParser(
+        prog="plw agent",
+        description="Code-change task entrypoint (after plw doctor). "
+                    "'orient' grounds the task in the graph and issues the first "
+                    "receipt; 'chain' runs orient -> resolve-target -> "
+                    "evidence-needs -> capability-match in one process. "
+                    "Orientation only: no execution or mutation authority.",
+        epilog="Example: plw agent orient . --task \"fix login redirect\" --json. "
+               "Read target_resolution before specialized commands; ambiguity "
+               "blocks routing — narrow with --target FILE. Entry stages take "
+               "no --receipt; later stages read it and name the next command.",
+    )
+    parser.add_argument("operation", choices=("orient", "chain"), help="orient = first stage only; chain = full pipeline")
+    parser.add_argument("root", nargs="?", default=".", help="target repo root (default: .)")
+    parser.add_argument("task_pos", nargs="?", default=None, help="task text (or use --task)")
+    parser.add_argument("--root", default=None, dest="root_flag", help="explicit root; wins over positional")
+    parser.add_argument("--task", default=None, help="task description")
+    parser.add_argument("--target", action="append", default=[], help="known target file (repeatable)")
     parser.add_argument("--top", type=int, default=8)
     parser.add_argument("--neighbors", type=int, default=8)
     parser.add_argument("--with-candidates", action="store_true", dest="with_candidates")
