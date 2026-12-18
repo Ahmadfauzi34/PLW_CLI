@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 import re
 import sys
 from pathlib import Path
@@ -262,6 +263,28 @@ def cmd_angular_anchors(args: List[str]) -> int:
     return 0
 
 
+def _topology_cache_line(engine: Dict[str, Any], cache_mode: Any,
+                         elapsed_s: float) -> str:
+    """Declared cost line: cold engine build vs warm cache, with elapsed.
+
+    A cold topology run builds the engine index and symbol layer;
+    that cost must be visible in the answer, not only in CHANGELOG.
+    """
+    cov = (engine or {}).get("coverage", {}) or {}
+    status = cov.get("cache_status")
+    if not (engine or {}).get("available"):
+        return f"# Elapsed: {elapsed_s:.1f}s | engine layer unavailable"
+    if str(cache_mode or "").lower() == "off":
+        return (f"# Elapsed: {elapsed_s:.1f}s | engine cache: off "
+                "(layer built this run, not reused)")
+    if status == "hit":
+        return (f"# Elapsed: {elapsed_s:.1f}s | engine cache: hit "
+                "(warm; index/layer reused)")
+    return (f"# Elapsed: {elapsed_s:.1f}s | engine cache: miss — "
+            "cold run, engine index/layer built this run; "
+            "the next run reuses the cache")
+
+
 def cmd_topology(args: List[str]) -> int:
     """Bounded first-contact file→import→file orientation for a target repository."""
     parser = _PlwArgumentParser(
@@ -272,6 +295,10 @@ def cmd_topology(args: List[str]) -> int:
         epilog="Example: plw topology . --json. Read unresolved imports before "
                "trusting absence: an unreferenced file may still be a "
                "public_surface or entrypoint_candidate in plw check inventory. "
+               "Cost: a cold run on a root builds the engine index and "
+               "symbol layer (tens of seconds on a large corpus); warm "
+               "runs reuse the cache and take seconds. The human output "
+               "declares elapsed time and engine cache hit/miss. "
                "Next: plw ast defs/callers for symbols, plw agent orient for tasks.",
     )
     parser.add_argument("root", nargs="?", default=".", help="target repo root (default: .)")
@@ -285,6 +312,7 @@ def cmd_topology(args: List[str]) -> int:
     parser.add_argument("--json", action="store_true", dest="as_json", help="machine-readable envelope")
     opts = _parse_cli_args(parser, args)
     opts.root = opts.root_flag if opts.root_flag is not None else opts.root
+    _started = time.monotonic()
     result = hott_kernel.kernel_topology(
         opts.root,
         top_n=opts.top,
@@ -327,6 +355,8 @@ def cmd_topology(args: List[str]) -> int:
                     print(f"# Engine layer: {cov.get('symbol_nodes', 0)} symbol nodes, {cov.get('symbol_edges', 0)} symbol edges (scope {cov.get('scope', 'target-grounded')})")
                 else:
                     print("# Engine layer: unavailable (" + str(engine.get("reason", ""))[:120] + ")")
+            print(_topology_cache_line(engine, opts.cache_mode,
+                                       time.monotonic() - _started))
             print("# Next: resolve the task target inside this topology before selecting a specialized capability.")
     return code
 

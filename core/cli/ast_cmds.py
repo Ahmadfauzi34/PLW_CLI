@@ -250,6 +250,10 @@ def cmd_ast(args: List[str]) -> int:
                            else PATH_DEFAULT_DEPTH),
                     limit=opts.limit, cache_dir=opts.cache_dir,
                 )
+            # graph_miss opt-in lives here and only here: the ast
+            # callers answer surface pays the per-name cross-check
+            # (unless --no-graph-miss); run_query/run_batch_query
+            # default it off so internal consumers never pay per symbol.
             # G8: a comma-separated query answers all names in one scan.
             names = [n.strip() for n in query.split(",") if n.strip()] \
                 if opts.operation in ("defs", "callers", "related") else []
@@ -260,14 +264,16 @@ def cmd_ast(args: List[str]) -> int:
                     opts.operation, root, names,
                     binary, discovered_via, timeout_s,
                     opts.cache_dir, opts.limit,
-                    graph_miss=not opts.no_graph_miss,
+                    graph_miss=(opts.operation == "callers"
+                           and not opts.no_graph_miss),
                 )
             else:
                 result = run_query(
                     opts.operation, root, query,
                     binary, discovered_via, timeout_s, opts.limit,
                     opts.cache_dir,
-                    graph_miss=not opts.no_graph_miss,
+                    graph_miss=(opts.operation == "callers"
+                           and not opts.no_graph_miss),
                 )
     except EngineError as exc:
         result = error_envelope(opts.operation, str(root), query or "", str(exc))

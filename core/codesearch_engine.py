@@ -768,7 +768,8 @@ def _attach_graph_miss(
             "method": GRAPH_MISS_METHOD,
             "status": "disabled",
             "authority": (
-                "cross-check disabled by --no-graph-miss; name "
+                "cross-check disabled (--no-graph-miss or an "
+                "internal query that did not opt in); name "
                 "occurrences were not checked against the callers "
                 "graph, so absence of candidates proves nothing"
             ),
@@ -778,8 +779,8 @@ def _attach_graph_miss(
                     "trailing_name": _callee_base(name),
                     "status": "disabled",
                     "reason": (
-                        "disabled by --no-graph-miss; occurrences "
-                        "not cross-checked"
+                        "disabled (--no-graph-miss or internal "
+                        "query); occurrences not cross-checked"
                     ),
                     "candidates": [], "total_candidates": 0,
                 }
@@ -903,9 +904,15 @@ def run_query(
     timeout_s: int,
     limit: Optional[int] = None,
     cache_dir: Optional[str] = None,
-    graph_miss: bool = True,
+    graph_miss: bool = False,
 ) -> Dict[str, Any]:
-    """One engine query end to end: engine check, then the structural call."""
+    """One engine query end to end: engine check, then the structural call.
+
+    ``graph_miss`` defaults off: the per-name occurrence cross-check
+    is an answer-surface cost, opted into explicitly by the
+    ``ast callers`` CLI only. Internal consumers (topology,
+    affected, path) must not pay it per symbol.
+    """
     if limit is not None and limit < 0:
         raise EngineError("limit must be >= 0")
     engine = engine_status(binary, discovered_via, cache_dir)
@@ -1015,7 +1022,7 @@ def run_batch_query(
     timeout_s: int,
     cache_dir: Optional[str] = None,
     limit: Optional[int] = None,
-    graph_miss: bool = True,
+    graph_miss: bool = False,
 ) -> Dict[str, Any]:
     """Many engine queries in one scan (G8).
 
