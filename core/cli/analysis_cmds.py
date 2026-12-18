@@ -276,6 +276,19 @@ def _format_check_output(result: Dict[str, Any], as_json: bool = False) -> None:
                 s=(coverage.get("suppressions_applied") or {}).get("total", 0),
             )
         )
+    _config_cov = coverage.get("config") or {}
+    if _config_cov.get("discovered"):
+        print(
+            "# Config: discovered {d} = platform {p} + literal {l} + "
+            "unreferenced {u} + excluded lockfile {x} "
+            "(outside code invariant; detail: coverage.config)".format(
+                d=_config_cov.get("discovered", "?"),
+                p=_config_cov.get("platform_convention", "?"),
+                l=_config_cov.get("literal_referenced", "?"),
+                u=_config_cov.get("unreferenced", "?"),
+                x=_config_cov.get("excluded_lockfile", "?"),
+            )
+        )
     _type_only_sccs = summary.get("type_only_cyclic_sccs")
     if _type_only_sccs:
         print(
@@ -800,9 +813,18 @@ def cmd_check(args: List[str]) -> int:
                "and dynamic shell-path candidates stay potential_unproven. "
                "Shell (.sh/.bash) is a source class: script_reference "
                "edges (source/bash/exec/path call), never imports. "
-               "Declared limit: Makefile/CI YAML and extensionless "
-               "scripts are not graph nodes yet (config class, B2), so "
-               "a script only CI invokes still reads unreferenced. "
+               "Config (.json/.yaml/.yml/.toml, Makefile, workflow YAML) "
+               "is its own class in coverage.config, outside the code "
+               "invariant: platform_convention (package.json/tsconfig/"
+               "Makefile/workflow), literal_referenced (heuristic "
+               "file:line, match_kind path vs basename_only; a "
+               "generic basename like config.json only counts on a "
+               "path match), unreferenced_config inventory at attention "
+               "none (outside-repo references not visible), lockfiles "
+               "excluded with reason. A literal Makefile/config "
+               "reference raises a shell candidate to config_referenced. "
+               "Declared limit: extensionless scripts are not graph "
+               "nodes. "
                "Stale suppressions for "
                "analyzers that did not run (opt-in perf.* by default) surface "
                "only via plw calibrate status (file level) or plw check "

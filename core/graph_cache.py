@@ -54,7 +54,7 @@ except ImportError:
 
 # v3: shell source class joins discovery (B1) — caches written
 # without .sh/.bash vertices must not be read as complete.
-CACHE_SCHEMA_VERSION = "shared-graph-cache-v3"
+CACHE_SCHEMA_VERSION = "shared-graph-cache-v4"
 LEGACY_CACHE_SCHEMA_VERSIONS = ("shared-graph-cache-v1",)
 STABLE_PARSER_VERSION = f"imports-v3-shell+shared-graph-{SHARED_GRAPH_SCHEMA_VERSION}"
 EXPERIMENTAL_PARSER_VERSION = f"imports-v3-shell-selfhost+shared-graph-{SHARED_GRAPH_SCHEMA_VERSION}"

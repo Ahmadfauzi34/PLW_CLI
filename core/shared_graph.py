@@ -23,6 +23,7 @@ import datetime
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+from core.config_coverage import build_config_coverage as _build_config_coverage
 from core.project_calibration import (
     audit_calibration_rules as _audit_calibration_rules,
     calibration_alias_rules as _calibration_alias_rules,
@@ -3150,6 +3151,28 @@ def build_shared_graph(
         node_metadata, resolution_state.ambiguous_edges
     )
     _annotate_entrypoint_candidates(all_files, file_map, node_metadata)
+    # B2 config class: separate accounting outside the code
+    # invariant. A literal Makefile/config reference to a shell
+    # script raises it from entrypoint candidate to referenced
+    # (closes the B1 limit); code counts do not move.
+    _code_texts = {
+        _repo_relative_path(fp, scan_root_norm): file_map[fp]
+        for fp in all_files
+    }
+    _shell_rels = {
+        _repo_relative_path(fp, scan_root_norm)
+        for fp in all_files
+        if fp.endswith((".sh", ".bash"))
+    }
+    config_coverage = _build_config_coverage(
+        scan_root, ignore_dirs, _code_texts, _shell_rels
+    )
+    for fp in all_files:
+        _hits = config_coverage["shell_references"].get(
+            _repo_relative_path(fp, scan_root_norm)
+        )
+        if _hits:
+            node_metadata[fp]["config_referenced_by"] = _hits
     boundaries, file_to_boundary = _detect_boundaries(all_files, scan_root)
     type_shapes = _extract_corpus_type_shapes(all_files, file_map)
 
@@ -3218,6 +3241,7 @@ def build_shared_graph(
         graph_files=all_files,
         ignore_dirs=ignore_dirs,
     )
+    result["coverage"]["config"] = config_coverage
     if calibration_state is not None:
         if cal_config is not None:
             audit_source_paths = (
