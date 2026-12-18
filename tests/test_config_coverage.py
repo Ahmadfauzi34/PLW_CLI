@@ -84,6 +84,43 @@ class ConfigCoverageTests(unittest.TestCase):
                 "Makefile",
             )
 
+
+    def test_platform_build_convention_patterns(self):
+        with tempfile.TemporaryDirectory() as root:
+            for rel in (
+                "angular.json", ".postcssrc", ".postcssrc.json",
+                ".postcssrc.js", "detekt.yml", "detekt-formatting.yml",
+                "gradle.properties", "gradle/module.properties",
+            ):
+                _write(root, rel, "{}\\n")
+            block = build_config_coverage(
+                root, set(DEFAULT_IGNORE_DIRS), {}, set(),
+            )
+            by_file = {item["file"]: item for item in block["items"]}
+            expected = {
+                "angular.json": "build:angular",
+                ".postcssrc": "build:postcss",
+                ".postcssrc.json": "build:postcss",
+                ".postcssrc.js": "build:postcss",
+                "detekt.yml": "build:detekt",
+                "detekt-formatting.yml": "build:detekt",
+                "gradle.properties": "build:gradle",
+            }
+            for rel, referenced_by in expected.items():
+                with self.subTest(file=rel):
+                    self.assertEqual(by_file[rel]["class"], "platform_convention")
+                    self.assertEqual(by_file[rel]["subclass"], "build")
+                    self.assertEqual(by_file[rel]["referenced_by"], referenced_by)
+            # .properties is discoverable, but not every such file is a
+            # Gradle convention.
+            self.assertEqual(by_file["gradle/module.properties"]["class"],
+                             "unreferenced_config")
+            self.assertEqual(
+                block["discovered"],
+                block["platform_convention"] + block["literal_referenced"]
+                + block["unreferenced"] + block["excluded_lockfile"],
+            )
+
     def test_graph_code_numbers_unmoved_and_shell_referenced(self):
         with tempfile.TemporaryDirectory() as root:
             self._fixture(root)
