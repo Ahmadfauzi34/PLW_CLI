@@ -109,6 +109,9 @@ class GraphMissTestCase(unittest.TestCase):
         self.tmp.cleanup()
 
     def callers(self, name="ownsDraft", **kwargs):
+        # Answer-surface opt-in, as ast_cmds does: run_query defaults
+        # graph_miss off so internal consumers never pay per symbol.
+        kwargs.setdefault("graph_miss", True)
         return ce.run_query("callers", self.fixture, name, self.stub,
                             "explicit", 30, **kwargs)
 
@@ -193,6 +196,25 @@ class GraphMissTestCase(unittest.TestCase):
         self.assertEqual(by_name["ownsDraft"]["status"], "disabled")
         self.assertEqual(by_name["update"]["status"], "disabled")
 
+    def test_default_internal_query_does_not_pay_crosscheck(self):
+        # No opt-in: disabled declared, no occurrence search run.
+        log = self.root / "args.log"
+        os.environ["STUB_ARGS_LOG"] = str(log)
+        out = ce.run_query("callers", self.fixture, "ownsDraft",
+                           self.stub, "explicit", 30)
+        self.assertEqual(out["graph_miss"]["status"], "disabled")
+        os.environ["STUB_BATCH"] = "1"
+        out = ce.run_batch_query(
+            "callers", self.fixture, ["ownsDraft"],
+            self.stub, "explicit", 30)
+        self.assertEqual(
+            out["graph_miss"]["by_name"]["ownsDraft"]["status"],
+            "disabled")
+        invocations = [json.loads(ln) for ln in
+                       log.read_text().splitlines() if ln.strip()]
+        self.assertFalse(any("--all" in a for a in invocations),
+                         invocations)
+
     def test_ast_help_states_opt_out_and_definition_label(self):
         import io
         from contextlib import redirect_stdout
@@ -221,7 +243,7 @@ class GraphMissTestCase(unittest.TestCase):
         os.environ["STUB_BATCH"] = "1"
         out = ce.run_batch_query(
             "callers", self.fixture, ["ownsDraft", "update"],
-            self.stub, "explicit", 30)
+            self.stub, "explicit", 30, graph_miss=True)
         by_name = out["graph_miss"]["by_name"]
         self.assertEqual(by_name["ownsDraft"]["status"], "checked")
         self.assertEqual(by_name["ownsDraft"]["total_candidates"], 3)

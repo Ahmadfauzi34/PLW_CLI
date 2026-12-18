@@ -777,9 +777,15 @@ def _build_engine_layer(
 
     defs_by_symbol: Dict[str, List[Dict[str, Any]]] = {}
     defs_batch_failed = False
+    # graph_miss=False on every internal batch below: the cross-check
+    # is a per-name occurrence search for the ast callers answer
+    # surface. Topology queries hundreds of symbols in one batch;
+    # attaching it here multiplied that search per symbol and made
+    # topology time out (>180s on a 554-file corpus). Internal
+    # consumers (affected/path already opt out) never read it.
     if symbols:
         try:
-            defs = run_batch_query("defs", root_path, symbols, binary_path, discovered_via, timeout_s)
+            defs = run_batch_query("defs", root_path, symbols, binary_path, discovered_via, timeout_s, graph_miss=False)
             batch_modes.add(str(defs.get("batch_mode") or "batch"))
             defs_by_symbol = defs.get("grouped") or {}
         except EngineError:
@@ -845,13 +851,13 @@ def _build_engine_layer(
     related_by_symbol: Dict[str, List[Dict[str, Any]]] = {}
     if with_defs:
         try:
-            callers = run_batch_query("callers", root_path, with_defs, binary_path, discovered_via, timeout_s)
+            callers = run_batch_query("callers", root_path, with_defs, binary_path, discovered_via, timeout_s, graph_miss=False)
             batch_modes.add(str(callers.get("batch_mode") or "batch"))
             calls_by_symbol = callers.get("grouped") or {}
         except EngineError:
             symbols_failed.extend(with_defs)
         try:
-            related = run_batch_query("related", root_path, with_defs, binary_path, discovered_via, timeout_s)
+            related = run_batch_query("related", root_path, with_defs, binary_path, discovered_via, timeout_s, graph_miss=False)
             batch_modes.add(str(related.get("batch_mode") or "batch"))
             related_by_symbol = related.get("grouped") or {}
         except EngineError:
