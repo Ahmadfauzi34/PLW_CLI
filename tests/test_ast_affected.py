@@ -13,6 +13,8 @@ Stub engine graph:
   orderTarget <- ParentCert (single_definition, certain)
   ParentPot/ParentCert <- Shared (same-level upgrade: Shared is
     certain regardless of parent processing order)
+  tieTarget <- ParentCert/ParentCertAlt <- Shared (same-certainty
+    representative edge is stable across parent processing order)
   lifeTarget <- onCreate <- ShouldNotAppearLife (lifecycle name
     discovered as node, never expanded)
 """
@@ -99,7 +101,8 @@ STUB_SOURCE = textwrap.dedent(
         CALLS["tieTarget"] = list(reversed(CALLS["tieTarget"]))
     DEFS = {"target": 1, "Alpha": 2, "Beta": 1, "run": 1, "Gamma": 1,
             "orderTarget": 1, "ParentPot": 1, "ParentCert": 1,
-            "ParentCertAlt": 1, "tieTarget": 1, "Shared": 1, "lifeTarget": 1, "onCreate": 5}
+            "ParentCertAlt": 1, "tieTarget": 1, "Shared": 1,
+            "lifeTarget": 1, "onCreate": 5}
     if "--callers" in args:
         names = args[args.index("--callers") + 1].split(",")
         rows = [dict(r) for n in names for r in CALLS.get(n, [])]
@@ -298,8 +301,6 @@ class AffectedTestCase(unittest.TestCase):
                 nodes["Shared"]["via"],
             ))
         self.assertEqual(results[0], results[1])
-
-
     def test_same_level_certain_parent_tie_break_is_order_independent(self):
         # Two certain parents reach Shared at the same depth. The
         # representative edge must be stable even when batch order flips.
