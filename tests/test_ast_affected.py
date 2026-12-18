@@ -65,6 +65,8 @@ STUB_SOURCE = textwrap.dedent(
              "callee": "nav.orderTarget", "text": "nav.orderTarget()"},
             {"path": "e.kt", "line": 51, "caller": "ParentCert",
              "callee": "orderTarget", "text": "orderTarget()"},
+            {"path": "e.kt", "line": 52, "caller": "ParentCertAlt",
+             "callee": "orderTarget", "text": "orderTarget()"},
         ],
         "ParentPot": [
             {"path": "f.kt", "line": 60, "caller": "Shared",
@@ -73,6 +75,10 @@ STUB_SOURCE = textwrap.dedent(
         "ParentCert": [
             {"path": "g.kt", "line": 70, "caller": "Shared",
              "callee": "ParentCert", "text": "ParentCert()"},
+        ],
+        "ParentCertAlt": [
+            {"path": "h.kt", "line": 75, "caller": "Shared",
+             "callee": "ParentCertAlt", "text": "ParentCertAlt()"},
         ],
         "lifeTarget": [
             {"path": "h.kt", "line": 80, "caller": "onCreate",
@@ -88,7 +94,7 @@ STUB_SOURCE = textwrap.dedent(
         CALLS["orderTarget"] = list(reversed(CALLS["orderTarget"]))
     DEFS = {"target": 1, "Alpha": 2, "Beta": 1, "run": 1, "Gamma": 1,
             "orderTarget": 1, "ParentPot": 1, "ParentCert": 1,
-            "Shared": 1, "lifeTarget": 1, "onCreate": 5}
+            "ParentCertAlt": 1, "Shared": 1, "lifeTarget": 1, "onCreate": 5}
     if "--callers" in args:
         names = args[args.index("--callers") + 1].split(",")
         rows = [dict(r) for n in names for r in CALLS.get(n, [])]
@@ -287,6 +293,42 @@ class AffectedTestCase(unittest.TestCase):
                 nodes["Shared"]["via"],
             ))
         self.assertEqual(results[0], results[1])
+
+
+    def test_same_level_certain_parent_tie_break_is_order_independent(self):
+        # Two certain parents reach Shared at the same depth. The
+        # representative edge must be stable even when batch order flips.
+        results = []
+        for order in ("forward", "reverse"):
+            with mock.patch.dict(os.environ, {"AFFECTED_ORDER": order}):
+                out = self.affected(query="orderTarget", depth=2)
+            eng = out["engine_result"]
+            nodes = {n["symbol"]: n for n in eng["nodes"]}
+            shared = nodes["Shared"]
+            self.assertEqual(shared["certainty"], "certain")
+            self.assertEqual(shared["via"], "ParentCert")
+            self.assertEqual(shared["path"], "g.kt")
+            self.assertEqual(shared["line"], 70)
+            self.assertEqual(shared["impact_path"],
+                             ["orderTarget", "ParentCert", "Shared"])
+            self.assertEqual(eng["observed_edge_count"], 2)
+            results.append((
+                shared["via"], shared["path"], shared["line"],
+                shared["impact_path"], eng["observed_edge_count"],
+                eng["counts_by_certainty"], eng["counts_by_resolution"],
+            ))
+        self.assertEqual(results[0], results[1])
+
+    def test_affected_disables_graph_miss_cross_check(self):
+        with mock.patch.object(
+                ce, "run_batch_query", wraps=ce.run_batch_query) as batch:
+            out = self.affected(depth=2)
+        self.assertTrue(out["ok"])
+        self.assertTrue(batch.call_args_list)
+        self.assertTrue(all(
+            call.kwargs.get("graph_miss") is False
+            for call in batch.call_args_list
+        ))
 
     def test_lifecycle_name_not_expanded_declared(self):
         out = self.affected(query="lifeTarget", depth=3)
