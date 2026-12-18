@@ -1337,7 +1337,7 @@ def _edge_resolution(callee: Any, target: str, defs_count: int) -> str:
 def _affected_edge_sort_key(edge: Dict[str, Any]) -> Tuple[str, ...]:
     """Stable representative ordering for equal-depth, equally-certain edges."""
     return tuple(str(edge.get(key) or "") for key in (
-        "from", "path", "line", "callee", "text",
+        "to", "from", "path", "line", "callee", "text",
     ))
 
 
