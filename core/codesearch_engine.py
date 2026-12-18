@@ -1334,7 +1334,6 @@ def _edge_resolution(callee: Any, target: str, defs_count: int) -> str:
     return "name_only"
 
 
-
 def _affected_edge_sort_key(edge: Dict[str, Any]) -> Tuple[str, ...]:
     """Stable representative ordering for equal-depth, equally-certain edges."""
     return tuple(str(edge.get(key) or "") for key in (
@@ -1468,7 +1467,8 @@ def run_affected(
                         # happens to be processed first; retain the other
                         # edge as observed collision evidence.
                         idx = node_index[caller_name]
-                        if _affected_edge_sort_key(edge) < _affected_edge_sort_key(edges[idx]):
+                        if (_affected_edge_sort_key(edge)
+                                < _affected_edge_sort_key(edges[idx])):
                             observed_edges.append(
                                 {**edges[idx],
                                  "observed_reason": "already_visited"})
