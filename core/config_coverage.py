@@ -1,4 +1,4 @@
-"""Config coverage class (B2): JSON/YAML/TOML/Makefile accounting.
+"""Config coverage class (B2): build/config file inventory and references.
 
 Config is not code: these files never enter the code graph, never
 count in ``files_discovered = analyzed + excluded + failed``, and
@@ -13,9 +13,10 @@ Classification is layered, strongest evidence first:
 - ``excluded_lockfile``: known lockfiles, counted with the reason
   (``excluded_config``) instead of vanishing.
 - ``platform_convention``: files a platform/build tool reads by
-  convention — ``package.json``, ``tsconfig*.json``, ``Makefile``,
-  ``.github/workflows/*.yml`` (platform subclass). ``referenced_by``
-  names the platform/build, not an in-repo importer.
+  convention — ``package.json``, ``angular.json``, ``.postcssrc*``,
+  ``detekt*.yml``, ``gradle.properties``, ``tsconfig*.json``,
+  ``Makefile``, and ``.github/workflows/*.yml`` (platform subclass).
+  ``referenced_by`` names the platform/build, not an in-repo importer.
 - ``literal_referenced``: the config's path or basename appears as a
   literal token in code, shell, or another config file
   (config-to-config is included; it is one token index over texts
@@ -59,7 +60,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-CONFIG_EXTENSIONS = (".json", ".yaml", ".yml", ".toml")
+CONFIG_EXTENSIONS = (".json", ".yaml", ".yml", ".toml", ".properties")
 MAKEFILE_NAMES = frozenset({"Makefile", "makefile", "GNUmakefile"})
 LOCKFILE_NAMES = frozenset({
     "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock",
@@ -105,6 +106,7 @@ def _normalize(path: str) -> str:
 def _is_config_name(filename: str) -> bool:
     return (
         filename.endswith(CONFIG_EXTENSIONS)
+        or filename.startswith(".postcssrc")
         or filename in MAKEFILE_NAMES
         or filename in LOCKFILE_NAMES
     )
@@ -117,6 +119,14 @@ def _platform_convention(rel: str) -> Optional[Dict[str, str]]:
         return {"subclass": "platform", "referenced_by": "platform:github_actions"}
     if base == "package.json":
         return {"subclass": "build", "referenced_by": "build:npm"}
+    if base == "angular.json":
+        return {"subclass": "build", "referenced_by": "build:angular"}
+    if base == "gradle.properties":
+        return {"subclass": "build", "referenced_by": "build:gradle"}
+    if base.startswith(".postcssrc"):
+        return {"subclass": "build", "referenced_by": "build:postcss"}
+    if base.startswith("detekt") and base.endswith((".yml", ".yaml")):
+        return {"subclass": "build", "referenced_by": "build:detekt"}
     if base.startswith("tsconfig") and base.endswith(".json"):
         return {"subclass": "build", "referenced_by": "build:typescript"}
     if base in MAKEFILE_NAMES:
@@ -402,14 +412,14 @@ def build_config_coverage(
     discovered = len(rel_files)
     return {
         "definition": (
-            "config files (.json/.yaml/.yml/.toml, Makefile, "
+            "config files (.json/.yaml/.yml/.toml/.properties, .postcssrc*, Makefile, "
             ".github/workflows/*.yml) are not code: outside the "
             "files_discovered invariant, never graph nodes, never "
             "orphans. Own invariant: discovered = "
             "platform_convention + literal_referenced + "
             "unreferenced + excluded_lockfile. platform_convention "
             "is read by a platform/build tool by convention "
-            "(package.json, tsconfig*.json, Makefile, workflow "
+            "(package.json, angular.json, .postcssrc*, detekt*.yml, gradle.properties, tsconfig*.json, Makefile, workflow "
             "YAML); literal_referenced means the path/basename "
             "appears as a literal token in code, shell, or another "
             "config file (config-to-config included; file:line is "
