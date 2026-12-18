@@ -1334,6 +1334,13 @@ def _edge_resolution(callee: Any, target: str, defs_count: int) -> str:
     return "name_only"
 
 
+def _affected_edge_sort_key(edge: Dict[str, Any]) -> Tuple[str, ...]:
+    """Stable representative ordering for equal-depth, equally-certain edges."""
+    return tuple(str(edge.get(key) or "") for key in (
+        "to", "from", "path", "line", "callee", "text",
+    ))
+
+
 def run_affected(
     root: Path,
     query: str,
@@ -1430,18 +1437,11 @@ def run_affected(
                     continue
                 if caller_name in visited:
                     prior_depth, prior_certainty = visited[caller_name]
-                    if (prior_depth == level
+                    if (prior_depth == level and caller_name in node_index
                             and prior_certainty == "potential"
-                            and certainty == "certain"
-                            and caller_name in node_index):
-                        # Same-level rediscovery through a certain
-                        # parent upgrades the node (mirrors
-                        # run_path): certainty must not depend on
-                        # caller processing order, and potential
-                        # must not propagate from an unlucky order.
-                        # The node edge is replaced, not duplicated,
-                        # so counts stay reconciled; the displaced
-                        # potential edge is observed, not lost.
+                            and certainty == "certain"):
+                        # A certain path upgrades a same-level potential
+                        # discovery, independent of parent processing order.
                         idx = node_index[caller_name]
                         observed_edges.append(
                             {**edges[idx],
@@ -1458,6 +1458,34 @@ def run_affected(
                             "line": row.get("line"),
                             "impact_path": paths[caller_name],
                         })
+                    elif (prior_depth == level and caller_name in node_index
+                          and prior_certainty == "certain"
+                          and certainty == "certain"):
+                        # Multiple equally-certain parents can reach the
+                        # same node at the same depth. Pick a stable
+                        # representative edge rather than whichever batch
+                        # happens to be processed first; retain the other
+                        # edge as observed collision evidence.
+                        idx = node_index[caller_name]
+                        if (_affected_edge_sort_key(edge)
+                                < _affected_edge_sort_key(edges[idx])):
+                            observed_edges.append(
+                                {**edges[idx],
+                                 "observed_reason": "already_visited"})
+                            edges[idx] = edge
+                            paths[caller_name] = (
+                                paths.get(target, [target]) + [caller_name])
+                            nodes[idx].update({
+                                "via": target,
+                                "resolution": resolution,
+                                "path": row.get("path"),
+                                "line": row.get("line"),
+                                "impact_path": paths[caller_name],
+                            })
+                        else:
+                            observed_edges.append(
+                                {**edge,
+                                 "observed_reason": "already_visited"})
                     else:
                         # Already discovered (shallower, same level
                         # without upgrade, or the query itself, a
