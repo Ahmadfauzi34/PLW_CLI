@@ -1182,3 +1182,268 @@ def run_batch_query(
             timeout_s, engine, enabled=graph_miss,
         )
     return out
+
+
+# -- Affected (A1 symbol graph, transitive callers) -------------------
+#
+# `ast affected <root> X [--depth N]` answers "what is affected if X
+# changes" by walking the engine's structural callers graph backwards
+# (callers of X, callers of those callers, ...) bounded by depth and a
+# node cap. No new store: each level is one batch --callers scan plus
+# one batch --defs scan (the defs count feeds edge resolution).
+#
+# Edge resolution is labeled, never implied:
+#   single_definition
+#             callee matches the target as written (verbatim,
+#             including bare==bare) AND exactly one definition of
+#             the target is visible to the engine. That is all it
+#             means: one visible definition, NOT proof the call
+#             points at that symbol (an unseen receiver type or a
+#             definition outside the scanned tree can still make
+#             the edge land elsewhere).
+#   qualified callee carries a qualifier the target does not
+#             (`navigator.pickModels` for `pickModels`) and the
+#             target has exactly one visible definition — the
+#             receiver type is unproven, so the edge may land on
+#             a same-named member of another type.
+#   name_only the target has zero or several visible definitions,
+#             the callee is bare while the target was qualified, or
+#             both are qualified with different qualifiers — only
+#             the trailing name matched, so the edge may land on a
+#             different symbol that shares the name.
+# Certainty: `certain` only for a node reached solely through
+# single_definition edges (no qualifier problem anywhere on its
+# impact path). A node reached through any qualified or name_only
+# edge is `potential`, not certain impact, and potential
+# propagates to everything reached through it. Caller names that
+# are generic/short are not
+# expanded (their caller lists are name collisions, not impact);
+# the skipped names are declared. Unknown enclosing caller ("-")
+# sites are terminal nodes, counted, never expanded.
+#
+# Edge kinds: the engine produces call edges only. It does not
+# produce inherits/implements edges for any of its tree-sitter
+# languages, so affected does not claim them — the coverage block
+# states that per answer instead of assuming uniformity.
+
+AFFECTED_DEFAULT_DEPTH = 2
+AFFECTED_MAX_DEPTH = 10
+AFFECTED_DEFAULT_CAP = 200
+AFFECTED_METHOD = (
+    "transitive structural callers (engine --callers, one batch scan "
+    "per depth level; batch --defs per level for target definition "
+    "counts); name-based, not type-resolved; graph_miss occurrence "
+    "cross-check is not run here — use plw ast callers for the "
+    "occurrence boundary of a single name"
+)
+AFFECTED_AUTHORITY = (
+    "affected nodes are name-based call-graph leads: "
+    "single_definition means exactly one definition of the target "
+    "is visible to the engine, not proof the call points at that "
+    "symbol; a node marked potential was reached through a "
+    "qualified edge (receiver type unproven) or a name_only edge "
+    "and may be a different symbol sharing the name; certain is "
+    "only a node reached solely through single_definition edges; "
+    "read the cited call site before claiming impact"
+)
+AFFECTED_RESOLUTION_DEFINITIONS = {
+    "single_definition": (
+        "callee as written matches the target and exactly one "
+        "definition of the target is visible; not proof the call "
+        "points at that symbol"),
+    "qualified": (
+        "callee carries a qualifier the target does not and the "
+        "target has one visible definition; receiver type "
+        "unproven, so the node is potential"),
+    "name_only": (
+        "zero/several visible definitions, or only the trailing "
+        "name matched; the node is potential"),
+}
+
+
+def _edge_resolution(callee: Any, target: str, defs_count: int) -> str:
+    callee_str = callee if isinstance(callee, str) else ""
+    if defs_count != 1:
+        return "name_only"
+    if callee_str == target:
+        return "single_definition"
+    target_qualified = "." in target or "::" in target
+    callee_qualified = "." in callee_str or "::" in callee_str
+    if callee_qualified and not target_qualified:
+        return "qualified"
+    if target_qualified and not callee_qualified:
+        return "name_only"
+    # Both qualified but not verbatim (different qualifier): only the
+    # trailing name is proven to match.
+    return "name_only"
+
+
+def run_affected(
+    root: Path,
+    query: str,
+    binary: Path,
+    discovered_via: str,
+    timeout_s: int,
+    depth: int = AFFECTED_DEFAULT_DEPTH,
+    limit: Optional[int] = None,
+    cache_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Transitive callers of ``query`` bounded by depth and node cap."""
+    if depth < 1 or depth > AFFECTED_MAX_DEPTH:
+        raise EngineError(
+            f"depth must be between 1 and {AFFECTED_MAX_DEPTH}")
+    cap = AFFECTED_DEFAULT_CAP if limit is None else limit
+    if cap < 0:
+        raise EngineError("limit must be >= 0")
+    started = time.monotonic()
+    engine = engine_status(binary, discovered_via, cache_dir)
+    nodes: List[Dict[str, Any]] = []
+    edges: List[Dict[str, Any]] = []
+    # symbol -> (depth, certainty) of its shallowest discovery
+    visited: Dict[str, Tuple[int, str]] = {query: (0, "certain")}
+    frontier: List[str] = [query]
+    # path of names from query to each frontier symbol (for potential)
+    paths: Dict[str, List[str]] = {query: [query]}
+    skipped_generic: List[str] = []
+    unknown_caller_sites = 0
+    total_discovered = 0
+    truncated = False
+    depth_reached = 0
+    levels: List[Dict[str, Any]] = []
+    for level in range(1, depth + 1):
+        if not frontier:
+            break
+        expandable = []
+        for name in frontier:
+            base = _callee_base(name)
+            if level > 1 and (len(base) < 4
+                              or base.lower() in GRAPH_MISS_GENERIC_NAMES):
+                if name not in skipped_generic:
+                    skipped_generic.append(name)
+            else:
+                expandable.append(name)
+        if not expandable:
+            break
+        callers_out = run_batch_query(
+            "callers", root, expandable, binary, discovered_via,
+            timeout_s, cache_dir, None, graph_miss=False)
+        defs_out = run_batch_query(
+            "defs", root, expandable, binary, discovered_via,
+            timeout_s, cache_dir, None, graph_miss=False)
+        grouped_calls = callers_out.get("grouped") or {}
+        grouped_defs = defs_out.get("grouped") or {}
+        next_frontier: List[str] = []
+        level_nodes = 0
+        for target in expandable:
+            defs_count = len({
+                (str(h.get("path")), h.get("start"))
+                for h in grouped_defs.get(target) or []
+                if isinstance(h, dict)
+            })
+            for row in grouped_calls.get(target) or []:
+                if not isinstance(row, dict):
+                    continue
+                caller = row.get("caller")
+                caller_name = caller if isinstance(caller, str) else ""
+                resolution = _edge_resolution(
+                    row.get("callee"), target, defs_count)
+                parent_certainty = visited.get(target, (0, "certain"))[1]
+                certainty = (
+                    "potential"
+                    if resolution != "single_definition"
+                    or parent_certainty == "potential"
+                    else "certain"
+                )
+                edge = {
+                    "from": caller_name or "-",
+                    "to": target,
+                    "callee": row.get("callee"),
+                    "kind": "calls",
+                    "resolution": resolution,
+                    "target_defs": defs_count,
+                    "depth": level,
+                    "path": row.get("path"),
+                    "line": row.get("line"),
+                    "text": str(row.get("text") or "").strip()[:200],
+                }
+                if not caller_name or caller_name == "-":
+                    unknown_caller_sites += 1
+                    edges.append(edge)
+                    continue
+                if caller_name in visited:
+                    # Already discovered shallower (or the query
+                    # itself, a cycle): keep the edge as evidence,
+                    # do not re-expand.
+                    edges.append(edge)
+                    continue
+                total_discovered += 1
+                if len(nodes) >= cap:
+                    truncated = True
+                    continue
+                visited[caller_name] = (level, certainty)
+                paths[caller_name] = paths.get(target, [target]) + [caller_name]
+                nodes.append({
+                    "symbol": caller_name,
+                    "depth": level,
+                    "certainty": certainty,
+                    "via": target,
+                    "resolution": resolution,
+                    "path": row.get("path"),
+                    "line": row.get("line"),
+                    "impact_path": paths[caller_name],
+                })
+                edges.append(edge)
+                level_nodes += 1
+                next_frontier.append(caller_name)
+        depth_reached = level
+        levels.append({
+            "depth": level,
+            "expanded": expandable,
+            "nodes": level_nodes,
+        })
+        frontier = next_frontier
+        if truncated:
+            break
+    counts_by_certainty = {"certain": 0, "potential": 0}
+    for node in nodes:
+        counts_by_certainty[node["certainty"]] += 1
+    counts_by_resolution = {"single_definition": 0, "qualified": 0,
+                            "name_only": 0}
+    for edge in edges:
+        counts_by_resolution[edge["resolution"]] += 1
+    result: Dict[str, Any] = {
+        "query": query,
+        "depth_requested": depth,
+        "depth_reached": depth_reached,
+        "cap": cap,
+        "truncated": truncated,
+        "total_discovered": total_discovered,
+        "nodes": nodes,
+        "edges": edges,
+        "levels": levels,
+        "counts_by_certainty": counts_by_certainty,
+        "counts_by_resolution": counts_by_resolution,
+        "resolution_definitions": AFFECTED_RESOLUTION_DEFINITIONS,
+        "skipped_generic_expansion": skipped_generic,
+        "unknown_caller_sites": unknown_caller_sites,
+        "edge_kind_coverage": {
+            "calls": "produced by engine --callers (name-based)",
+            "inherits": "not produced by the engine for any "
+                        "tree-sitter language; not claimed",
+            "implements": "not produced by the engine for any "
+                          "tree-sitter language; not claimed",
+            "tree_sitter_languages": list(TREE_SITTER_LANGUAGES),
+        },
+        "method": AFFECTED_METHOD,
+        "elapsed_ms": round((time.monotonic() - started) * 1000),
+    }
+    out = envelope("affected", root, query, engine, result)
+    out["summary"] = {"total": total_discovered, "shown": len(nodes)}
+    out["authority_note"] = AFFECTED_AUTHORITY + " " + AUTHORITY_NOTE
+    if not nodes:
+        out["fallback_hint"] = (
+            f"No structural callers of '{query}' within depth {depth}; "
+            "method references/callbacks leave no call edge — check "
+            f"the occurrence boundary with: plw ast callers {query}"
+        )
+    return out

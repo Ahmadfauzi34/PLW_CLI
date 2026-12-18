@@ -68,7 +68,8 @@ def cmd_ast(args: List[str]) -> int:
     parser = _PlwArgumentParser(
         prog="plw ast",
         description="Symbol questions via the tree-sitter engine: defs (where "
-                    "defined), callers (who calls it), related, search. Callers "
+                    "defined), callers (who calls it), affected (transitive "
+                    "callers — what a change reaches), related, search. Callers "
                     "are name-based leads, not proof — read the cited file "
                     "before claiming a call. Missing engine fails closed (exit 3).",
         epilog="Argument order: two positionals are always root-first (root, then "
@@ -84,13 +85,28 @@ def cmd_ast(args: List[str]) -> int:
                "are skipped with the reason declared. "
                "definition_occurrences_excluded counts only occurrences "
                "the common definition pattern detected, not every "
-               "definition.",
+               "definition. Affected walks callers transitively "
+               "(--depth N, default 2, max 10 — pass --depth "
+               "explicitly to walk deeper; --limit caps nodes, "
+               "default 200): every edge is labeled resolution "
+               "single_definition/qualified/name_only "
+               "(single_definition = exactly one definition "
+               "visible, not proof the call points at that "
+               "symbol), a node reached through a qualified "
+               "(receiver type unproven) or name_only edge is "
+               "potential, not certain impact, and potential "
+               "propagates; certain is only a node reached "
+               "solely through single_definition edges, "
+               "generic caller names are not expanded (declared), "
+               "and inherits/implements edges are not produced by "
+               "the engine for any language, so they are not claimed. "
+               "Example: plw ast affected . Greet --depth 2.",
     )
     parser.add_argument(
         "operation",
         choices=(
             "defs", "def", "definitions", "symbols",
-            "callers", "refs", "references",
+            "callers", "refs", "references", "affected",
             "related", "search", "doctor", "index",
             "status", "warm", "clean",
         ),
@@ -103,6 +119,11 @@ def cmd_ast(args: List[str]) -> int:
     parser.add_argument("--cache-dir", default=None)
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--depth", type=int, default=None,
+        help="affected only: transitive caller depth (default 2, max 10; "
+             "pass explicitly to walk deeper)",
+    )
     parser.add_argument(
         "--no-graph-miss", action="store_true", dest="no_graph_miss",
         help="callers only: skip the graph_miss occurrence cross-check "
@@ -120,7 +141,7 @@ def cmd_ast(args: List[str]) -> int:
     elif opts.operation in ("refs", "references"):
         opts.operation = "callers"
     query_derived_from_file = False
-    if opts.file_flag and opts.query is None and opts.operation in ("defs", "callers", "related", "search"):
+    if opts.file_flag and opts.query is None and opts.operation in ("defs", "callers", "related", "search", "affected"):
         if opts.root is None or os.path.isdir(opts.root):
             opts.query = Path(opts.file_flag).stem
             query_derived_from_file = True
@@ -136,6 +157,7 @@ def cmd_ast(args: List[str]) -> int:
             doctor_envelope,
             error_envelope,
             run_batch_query,
+            run_affected,
             run_index_command,
             run_query,
             EngineError,
@@ -162,15 +184,25 @@ def cmd_ast(args: List[str]) -> int:
         else:
             if not query:
                 parser.error(
-                    "plw ast defs|callers|related|search requires <query> — "
+                    "plw ast defs|callers|affected|related|search requires <query> — "
                     "write the query alone (root is the current directory), "
                     "write the root first then the query, or use --root DIR"
                 )
             binary, discovered_via = discover_codesearch(opts.binary)
+            if opts.operation == "affected":
+                from core.codesearch_engine import AFFECTED_DEFAULT_DEPTH
+                result = run_affected(
+                    root, query, binary, discovered_via, timeout_s,
+                    depth=(opts.depth if opts.depth is not None
+                           else AFFECTED_DEFAULT_DEPTH),
+                    limit=opts.limit, cache_dir=opts.cache_dir,
+                )
             # G8: a comma-separated query answers all names in one scan.
             names = [n.strip() for n in query.split(",") if n.strip()] \
                 if opts.operation in ("defs", "callers", "related") else []
-            if len(names) > 1:
+            if opts.operation == "affected":
+                pass  # result already computed above
+            elif len(names) > 1:
                 result = run_batch_query(
                     opts.operation, root, names,
                     binary, discovered_via, timeout_s,
@@ -286,6 +318,38 @@ def cmd_ast(args: List[str]) -> int:
                 print("# Shown: " + str(shown))
             if result.get("fallback_hint"):
                 print("# Hint: " + str(result.get("fallback_hint")))
+            if result.get("mode") == "affected":
+                eng = result.get("engine_result") or {}
+                counts = eng.get("counts_by_certainty") or {}
+                res = eng.get("counts_by_resolution") or {}
+                print("# Depth: " + str(eng.get("depth_reached")) +
+                      "/" + str(eng.get("depth_requested")) +
+                      " cap=" + str(eng.get("cap")) +
+                      " truncated=" + str(eng.get("truncated")) +
+                      " elapsed_ms=" + str(eng.get("elapsed_ms")))
+                print("# Certainty: certain=" + str(counts.get("certain")) +
+                      " potential=" + str(counts.get("potential")) +
+                      " (potential = reached through a qualified or "
+                      "name_only edge; certain = single_definition "
+                      "edges only)")
+                print("# Edge resolution: single_definition=" +
+                      str(res.get("single_definition")) +
+                      " qualified=" + str(res.get("qualified")) +
+                      " name_only=" + str(res.get("name_only")))
+                if eng.get("skipped_generic_expansion"):
+                    print("# Generic caller names not expanded: " +
+                          ", ".join(eng["skipped_generic_expansion"]))
+                if eng.get("unknown_caller_sites"):
+                    print("# Unknown-caller sites (terminal): " +
+                          str(eng["unknown_caller_sites"]))
+                print("# Edge kinds: calls only; inherits/implements "
+                      "not produced by the engine, not claimed")
+                for node in eng.get("nodes") or []:
+                    print(f"{node.get('path')}:{node.get('line')}\t"
+                          f"depth={node.get('depth')}\t"
+                          f"{node.get('symbol')} -> {node.get('via')}\t"
+                          f"[{node.get('resolution')}]"
+                          + (" [potential]" if node.get("certainty") == "potential" else ""))
             grouped = result.get("grouped")
             if isinstance(grouped, dict):
                 print("# Batch: " + str(result.get("batch_mode")) +

@@ -343,7 +343,7 @@ def dynamic_context(root: str = ".") -> Dict[str, Any]:
     elif engine_available:
         structural = {
             "available": True,
-            "route": "plw ast defs|callers|related|search <root> <query>",
+            "route": "plw ast defs|callers|affected|related|search <root> <query>",
             "reason": "engine available",
         }
     elif not needs_engine:
