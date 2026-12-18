@@ -412,14 +412,16 @@ def build_config_coverage(
     discovered = len(rel_files)
     return {
         "definition": (
-            "config files (.json/.yaml/.yml/.toml/.properties, .postcssrc*, Makefile, "
-            ".github/workflows/*.yml) are not code: outside the "
+            "config files (.json/.yaml/.yml/.toml/.properties, "
+            ".postcssrc*, Makefile, .github/workflows/*.yml) are not "
+            "code: outside the "
             "files_discovered invariant, never graph nodes, never "
             "orphans. Own invariant: discovered = "
             "platform_convention + literal_referenced + "
             "unreferenced + excluded_lockfile. platform_convention "
             "is read by a platform/build tool by convention "
-            "(package.json, angular.json, .postcssrc*, detekt*.yml, gradle.properties, tsconfig*.json, Makefile, workflow "
+            "(package.json, angular.json, .postcssrc*, detekt*.yml, "
+            "gradle.properties, tsconfig*.json, Makefile, workflow "
             "YAML); literal_referenced means the path/basename "
             "appears as a literal token in code, shell, or another "
             "config file (config-to-config included; file:line is "
