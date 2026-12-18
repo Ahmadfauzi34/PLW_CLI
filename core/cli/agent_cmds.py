@@ -31,6 +31,83 @@ from core.portable_agent import (
 )
 from core.semantic_affordance import describe_command, route_task_semantics
 
+# Orient slim projection caps (review 0.2.60): the default --json answer is
+# a summary an agent can afford in context; --full returns the old envelope.
+_ORIENT_SLIM_LIST_CAP = 10
+_ORIENT_SLIM_FINDING_CAP = 3
+_ORIENT_SLIM_CANDIDATE_CAP = 8
+_ORIENT_SLIM_ENGINE_EXAMPLES = 5
+_ORIENT_SLIM_STRING_CAP = 2500
+
+
+def _slim_cap_value(value, path, truncated):
+    if isinstance(value, dict):
+        return {k: _slim_cap_value(v, f"{path}.{k}" if path else k, truncated)
+                for k, v in value.items()}
+    if isinstance(value, list):
+        if len(value) > _ORIENT_SLIM_LIST_CAP:
+            truncated[path] = {"total": len(value), "shown": _ORIENT_SLIM_LIST_CAP}
+            value = value[:_ORIENT_SLIM_LIST_CAP]
+        return [_slim_cap_value(v, f"{path}[]", truncated) for v in value]
+    if isinstance(value, str) and len(value) > _ORIENT_SLIM_STRING_CAP:
+        truncated[path] = {"total_chars": len(value), "shown_chars": _ORIENT_SLIM_STRING_CAP}
+        return value[:_ORIENT_SLIM_STRING_CAP]
+    return value
+
+
+def _slim_orient_result(result):
+    """Default orient --json projection: counts + capped top examples.
+
+    The full envelope (engine symbol dump included) stays available via
+    --full, byte-for-byte the pre-slim shape. Receipt/next are carried
+    verbatim, so the receipt chain reads the slim answer unchanged.
+    """
+    if not isinstance(result, dict) or result.get("error"):
+        return result
+    truncated = {}
+    # Engine dump first, before the generic capper: counts must be the
+    # true totals, not the generic cap. Lists become count + examples;
+    # coverage/scalars stay.
+    import copy
+    out = copy.deepcopy(result)
+    engine = ((out.get("target_orientation") or {}).get("engine") or {})
+    if isinstance(engine, dict):
+        for key in ("symbol_edges", "symbol_nodes", "engine_file_edges"):
+            rows = engine.get(key)
+            if isinstance(rows, list):
+                engine[key] = {
+                    "count": len(rows),
+                    "examples": rows[:_ORIENT_SLIM_ENGINE_EXAMPLES],
+                    "truncated": len(rows) > _ORIENT_SLIM_ENGINE_EXAMPLES,
+                }
+                if len(rows) > _ORIENT_SLIM_ENGINE_EXAMPLES:
+                    truncated[f"target_orientation.engine.{key}"] = {
+                        "total": len(rows), "shown": _ORIENT_SLIM_ENGINE_EXAMPLES}
+    fp = out.get("finding_projection") or {}
+    if isinstance(fp.get("selected"), list) and len(fp["selected"]) > _ORIENT_SLIM_FINDING_CAP:
+        truncated["finding_projection.selected"] = {
+            "total": len(fp["selected"]), "shown": _ORIENT_SLIM_FINDING_CAP}
+        fp["selected"] = fp["selected"][:_ORIENT_SLIM_FINDING_CAP]
+        fp["shown"] = _ORIENT_SLIM_FINDING_CAP
+    res = out.get("target_resolution") or {}
+    if isinstance(res.get("candidate_targets"), list) and len(res["candidate_targets"]) > _ORIENT_SLIM_CANDIDATE_CAP:
+        truncated["target_resolution.candidate_targets"] = {
+            "total": len(res["candidate_targets"]), "shown": _ORIENT_SLIM_CANDIDATE_CAP}
+        res["candidate_targets"] = res["candidate_targets"][:_ORIENT_SLIM_CANDIDATE_CAP]
+    out = _slim_cap_value(out, "", truncated)
+    out["schema_version"] = "4.3.0-agent-work"
+    out["orient_projection"] = {
+        "level": "slim_default",
+        "definition": (
+            "Counts plus capped top examples; sections named in "
+            "truncated_sections were capped, not absent. The full envelope "
+            "is opt-in via --full. Receipt and next are verbatim."
+        ),
+        "full_envelope_flag": "--full",
+        "truncated_sections": truncated,
+    }
+    return out
+
 
 def cmd_resolve_target(args: List[str]) -> int:
     """Resolve task-relevant graph nodes before capability selection."""
@@ -417,6 +494,9 @@ def cmd_agent(args: List[str]) -> int:
                     "evidence-needs -> capability-match in one process. "
                     "Orientation only: no execution or mutation authority.",
         epilog="Example: plw agent orient . --task \"fix login redirect\" --json. "
+               "Orient --json is slim by default (counts + capped examples, "
+               "truncated_sections declared; receipt verbatim); --full returns "
+               "the full envelope including the engine symbol dump. "
                "Read target_resolution before specialized commands; ambiguity "
                "blocks routing — narrow with --target FILE. Entry stages take "
                "no --receipt; later stages read it and name the next command.",
@@ -437,6 +517,8 @@ def cmd_agent(args: List[str]) -> int:
     parser.add_argument("--full-engine", action="store_true")
     parser.add_argument("--full-engine-edges", action="store_true")
     parser.add_argument("--json", action="store_true", dest="as_json")
+    parser.add_argument("--full", action="store_true", dest="full",
+                        help="orient --json: full envelope instead of slim default")
     parser.add_argument("--receipt", default=None)
     opts = _parse_cli_args(parser, args)
     if opts.task is None:
@@ -500,7 +582,8 @@ def cmd_agent(args: List[str]) -> int:
     result = hott_kernel._attach_task_receipt(result, "orient", opts.task, opts.root)
     code = 0 if isinstance(result, dict) and not result.get("error") else 3
     if opts.as_json:
-        print(json.dumps(result, indent=2, ensure_ascii=False))
+        shown = result if opts.full else _slim_orient_result(result)
+        print(json.dumps(shown, indent=2, ensure_ascii=False))
     else:
         print("# [PLW Agent Orient]")
         if isinstance(result, dict) and result.get("error"):

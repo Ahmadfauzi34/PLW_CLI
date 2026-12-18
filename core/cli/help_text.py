@@ -45,7 +45,7 @@ and output, `plw capability describe <command> --json` for its contract,
   plw importers <file> [root] [--json]  who imports this file (file:line; ambiguous labeled separately)
 
 2. Code-change tasks (receipt pipeline)
-  plw agent orient [root] --task TASK [--target file] [--json]
+  plw agent orient [root] --task TASK [--target file] [--json] [--full]
                                         task entrypoint; orientation only, issues the first receipt
   plw chain <task> [root] [--json]      whole pipeline in one process: orient → resolve-target → evidence-needs → capability-match
   plw resolve-target|evidence-needs|capability-match <task> [root] [--json]
