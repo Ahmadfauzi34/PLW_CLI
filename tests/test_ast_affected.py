@@ -126,6 +126,16 @@ STUB_SOURCE = textwrap.dedent(
 
 
 class AffectedTestCase(unittest.TestCase):
+    def test_affected_edge_sort_key_distinguishes_parent(self):
+        shared = {"from": "Shared", "path": "same.kt", "line": 42,
+                  "callee": "Parent()", "text": "Parent()"}
+        first = {**shared, "to": "ParentA"}
+        second = {**shared, "to": "ParentB"}
+        self.assertNotEqual(ce._affected_edge_sort_key(first),
+                            ce._affected_edge_sort_key(second))
+        self.assertLess(ce._affected_edge_sort_key(first),
+                        ce._affected_edge_sort_key(second))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
