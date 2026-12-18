@@ -31,6 +31,7 @@ and output, `plw capability describe <command> --json` for its contract,
   plw doctor [root] [--json]            readiness gate; run first
   plw topology [root] [--top N] [--json]  file→import→file map: hubs, entrypoints, cycles (SCCs), unresolved imports
   plw ast <defs|callers|affected|related|search> [root] [query] [--json]
+  plw ast path <root> <A> <B> [--depth N] [--json]
                                         where symbols are defined / who calls them / transitive impact (tree-sitter engine, fail-closed)
   plw mermaid [root] [--depth 1|2|3|4]  architecture/dependency diagram, progressive zoom
   plw cycle-break [root] [--target FILE] [--json]   cycle-break advisories + feedback-arc cut plan
