@@ -139,6 +139,8 @@ _INVENTORY_TYPES = frozenset({
     "dependency_reach",
     "public_surface",
     "entrypoint_candidate",
+    "unreferenced_config",
+    "config_referenced",
 })
 
 

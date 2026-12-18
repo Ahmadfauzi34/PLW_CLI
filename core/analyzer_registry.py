@@ -89,7 +89,9 @@ ANALYZER_REGISTRY: Dict[str, Dict[str, Any]] = {}
 # (dynamic_import vs path_composition_only).
 # v6: shell source class (.sh/.bash discovered, script_reference
 # edges, shell entrypoint candidates, dynamic shell-path candidates).
-ANALYZER_ENGINE_SCHEMA_VERSION = "analyzer-engine-v6"
+# v7: config class (coverage.config, unreferenced_config inventory,
+# config_referenced shell rows).
+ANALYZER_ENGINE_SCHEMA_VERSION = "analyzer-engine-v7"
 
 
 def register_analyzer(name: str, fn: Any, description: str, category: str, available: bool = True) -> None:
@@ -168,6 +170,24 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
                     ),
                 })
                 continue
+            if meta.get("config_referenced_by"):
+                # Literal Makefile/config reference (B2): referenced,
+                # not a candidate and not an orphan. Evidence is a
+                # heuristic file:line pointer, stated as such.
+                inventory.append({
+                    "type": "config_referenced",
+                    "file": fp,
+                    "reason": "config_literal_reference",
+                    "fan_in": 0,
+                    "referenced_by": meta["config_referenced_by"],
+                    "observation": (
+                        f"File '{fp}' has fan_in=0 in the code graph "
+                        f"but is literally referenced from config "
+                        f"(Makefile/CI/config; heuristic file:line "
+                        f"evidence in referenced_by)."
+                    ),
+                })
+                continue
             if meta.get("public_surface"):
                 # Publish-registered (package.json files[]) with no
                 # in-repo importer: inventory, not an orphan finding.
@@ -225,6 +245,24 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
             })
 
     inventory.sort(key=lambda f: f["file"])
+    # B2: unreferenced config is its own inventory class (attention
+    # none via _INVENTORY_TYPES); outside-repo references are not
+    # visible, so this is not a dead-file claim.
+    for item in ((shared_graph.get("coverage") or {}).get("config") or {}).get("items") or []:
+        if item.get("class") == "unreferenced_config":
+            inventory.append({
+                "type": "unreferenced_config",
+                "file": item["file"],
+                "reason": "no_platform_convention_or_literal_reference",
+                "observation": (
+                    f"Config file '{item['file']}' is not read by "
+                    f"platform/build convention and no literal "
+                    f"reference was found in code, shell, or config. "
+                    f"References from outside the repo are not "
+                    f"visible; not a dead-file claim."
+                ),
+            })
+    inventory.sort(key=lambda f: (f["file"], f["type"]))
     findings.sort(key=lambda f: f["file"])
     variant_shadows.sort(key=lambda s: s["file"])
     variant_group_referenced.sort(key=lambda s: s["file"])

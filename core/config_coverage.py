@@ -1,0 +1,362 @@
+"""Config coverage class (B2): JSON/YAML/TOML/Makefile accounting.
+
+Config is not code: these files never enter the code graph, never
+count in ``files_discovered = analyzed + excluded + failed``, and
+are never orphans. They get their own coverage block with its own
+invariant::
+
+    config discovered = platform_convention + literal_referenced
+                      + unreferenced + excluded_lockfile
+
+Classification is layered, strongest evidence first:
+
+- ``excluded_lockfile``: known lockfiles, counted with the reason
+  (``excluded_config``) instead of vanishing.
+- ``platform_convention``: files a platform/build tool reads by
+  convention — ``package.json``, ``tsconfig*.json``, ``Makefile``,
+  ``.github/workflows/*.yml`` (platform subclass). ``referenced_by``
+  names the platform/build, not an in-repo importer.
+- ``literal_referenced``: the config's path or basename appears as a
+  literal token in code, shell, or another config file
+  (config-to-config is included; it is one token index over texts
+  already read). Evidence is ``file:line`` with
+  ``line_evidence: heuristic_pointer`` — a literal mention, not
+  proof the file is loaded. Each hit carries ``match_kind``:
+  ``path`` (full or suffix relative path mentioned — stronger) vs
+  ``basename_only`` (bare name — weaker, any same-named file could
+  be meant); the two are not one evidence class. A generic
+  basename (``config.json``, ``settings.yaml``, ``index.json``,
+  ``model.json`` and kin — see ``_GENERIC_BASENAME_STEMS``) only
+  counts on a ``path`` match: a bare generic name is a role word,
+  not an identity, so it never makes a file literal_referenced.
+- ``unreferenced_config``: none of the above. Inventory class,
+  attention none. The boundary is declared: references from outside
+  the repo (CI services, editors, operators, other repos) are not
+  visible here, so unreferenced is not a dead-file claim.
+
+Tags (counted separately, not invariant classes): ``test_fixture``
+for JSON under test directories, ``generated_like`` for paths with
+a ``dist``/``build``/``out`` segment. Ignore dirs match code
+discovery, with one declared exception: ``.github/workflows`` is
+walked despite the dot-dir prune, because workflow YAML is the
+platform subclass this class exists to account for.
+
+A literal reference from a Makefile (or any config) to a shell
+script in the graph is returned as ``shell_references`` so the
+caller can raise that script from entrypoint candidate to
+referenced — closing the B1 limit where a script only CI/Makefile
+invokes read unreferenced.
+"""
+
+import os
+import re
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+CONFIG_EXTENSIONS = (".json", ".yaml", ".yml", ".toml")
+MAKEFILE_NAMES = frozenset({"Makefile", "makefile", "GNUmakefile"})
+LOCKFILE_NAMES = frozenset({
+    "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock",
+    "poetry.lock", "Pipfile.lock", "composer.lock", "Gemfile.lock",
+    "flake.lock", "uv.lock",
+})
+_TEST_DIR_SEGMENTS = frozenset({
+    "test", "tests", "__tests__", "spec", "specs", "fixtures",
+    "testdata", "test-data",
+})
+_GENERATED_SEGMENTS = frozenset({"dist", "build", "out"})
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_@./+~-]+")
+# Basename stems that name a role, not an identity: a bare mention
+# ("config.json", "model.json") can mean any same-named file or a
+# placeholder, so generic basenames need a path match to count as
+# literal evidence. Exact stem only (app.config.json is specific).
+_GENERIC_BASENAME_STEMS = frozenset({
+    "app", "application", "base", "common", "config", "configuration",
+    "data", "default", "defaults", "env", "environment", "global",
+    "index", "local", "main", "manifest", "metadata", "model",
+    "options", "preferences", "properties", "setting", "settings",
+    "shared",
+})
+_ITEMS_LIMIT = 500
+_REFERENCED_BY_LIMIT = 5
+
+
+def _normalize(path: str) -> str:
+    return path.replace(os.sep, "/")
+
+
+def _is_config_name(filename: str) -> bool:
+    return (
+        filename.endswith(CONFIG_EXTENSIONS)
+        or filename in MAKEFILE_NAMES
+        or filename in LOCKFILE_NAMES
+    )
+
+
+def _platform_convention(rel: str) -> Optional[Dict[str, str]]:
+    """Platform/build convention class for a repo-relative path."""
+    base = rel.rsplit("/", 1)[-1]
+    if rel.startswith(".github/workflows/") and base.endswith((".yml", ".yaml")):
+        return {"subclass": "platform", "referenced_by": "platform:github_actions"}
+    if base == "package.json":
+        return {"subclass": "build", "referenced_by": "build:npm"}
+    if base.startswith("tsconfig") and base.endswith(".json"):
+        return {"subclass": "build", "referenced_by": "build:typescript"}
+    if base in MAKEFILE_NAMES:
+        return {"subclass": "build", "referenced_by": "build:make"}
+    return None
+
+
+def discover_config_files(
+    scan_root: str,
+    ignore_dirs: Set[str],
+) -> List[str]:
+    """Config-class files under scan_root, repo-relative, sorted.
+
+    Same ignore dirs and dot-dir prune as code discovery, except
+    ``.github/workflows`` which is walked deliberately.
+    """
+    found: List[str] = []
+    for root, dirs, files in os.walk(scan_root):
+        rel_root = _normalize(os.path.relpath(root, scan_root))
+        kept = []
+        for directory in dirs:
+            if directory in ignore_dirs:
+                continue
+            if directory.startswith("."):
+                # Declared exception: .github/workflows only.
+                if rel_root == "." and directory == ".github":
+                    kept.append(directory)
+                elif rel_root == ".github" and directory == "workflows":
+                    kept.append(directory)
+                continue
+            kept.append(directory)
+        dirs[:] = sorted(kept)
+        for filename in sorted(files):
+            if _is_config_name(filename):
+                rel = filename if rel_root == "." else f"{rel_root}/{filename}"
+                found.append(rel)
+    return sorted(found)
+
+
+def _normalize_token(token: str) -> str:
+    """Canonical literal token, keeping path-ness readable.
+
+    ``./config.json`` stays ``./config.json`` (a relative path was
+    mentioned, distinct from the bare basename); leading ``../``
+    segments and a leading ``/`` drop to the suffix path; a leading
+    dot is kept for dotfiles (``.postcssrc.json``); trailing dots
+    (sentence punctuation) drop.
+    """
+    token = token.rstrip(".")
+    while token.startswith("../"):
+        token = token[3:]
+    if token.startswith("/") and not token.startswith("//"):
+        token = token.lstrip("/")
+    return token
+
+
+def _token_index(
+    texts: Dict[str, str],
+) -> Dict[str, List[Tuple[str, int]]]:
+    """Path-like literal token -> [(file, line)] over given texts."""
+    index: Dict[str, List[Tuple[str, int]]] = {}
+    for path in sorted(texts):
+        for lineno, line in enumerate(texts[path].splitlines(), 1):
+            for raw in _TOKEN_RE.findall(line):
+                token = _normalize_token(raw)
+                if not token or "/" not in token and "." not in token:
+                    continue
+                hits = index.setdefault(token, [])
+                if len(hits) < _REFERENCED_BY_LIMIT and (path, lineno) not in hits:
+                    hits.append((path, lineno))
+    return index
+
+
+def _is_generic_basename(base: str) -> bool:
+    stem = base.lstrip(".").rsplit(".", 1)[0].lower()
+    return stem in _GENERIC_BASENAME_STEMS
+
+
+def _literal_hits(
+    rel: str,
+    index: Dict[str, List[Tuple[str, int]]],
+    *,
+    exclude: Set[str],
+) -> List[Dict[str, Any]]:
+    """Literal mentions of a path/basename, labeled by match kind.
+
+    ``match_kind: path`` — the full relative path, ``./`` + path, or
+    a suffix path (``host/tsconfig.json`` for
+    ``android/host/tsconfig.json``) was mentioned.
+    ``match_kind: basename_only`` — only the bare name; weaker
+    evidence, and for a generic basename it does not count at all.
+    A line mentioning both keeps the stronger ``path`` label.
+    """
+    base = rel.rsplit("/", 1)[-1]
+    generic = _is_generic_basename(base)
+    best: Dict[Tuple[str, int], str] = {}
+
+    def record(hits: List[Tuple[str, int]], kind: str) -> None:
+        for path, lineno in hits:
+            if path in exclude:
+                continue
+            if best.get((path, lineno)) != "path":
+                best[(path, lineno)] = kind
+
+    record(index.get("./" + rel, []), "path")
+    if "/" in rel:
+        record(index.get(rel, []), "path")
+        # Suffix-path mentions via token scan of index keys —
+        # bounded by distinct tokens.
+        for token, hits in index.items():
+            suffix = token[2:] if token.startswith("./") else token
+            if suffix != rel and suffix != base and "/" in suffix \
+                    and rel.endswith("/" + suffix):
+                record(hits, "path")
+    if not generic:
+        record(index.get(base, []), "basename_only")
+        # "./specific.yaml" for cfg/specific.yaml: a ./-prefixed bare
+        # name is still only a basename mention (for a root file it
+        # is ./rel, already recorded as path above and not downgraded).
+        record(index.get("./" + base, []), "basename_only")
+    out: List[Dict[str, Any]] = []
+    for (path, lineno), kind in sorted(best.items()):
+        out.append({
+            "file": path,
+            "line": lineno,
+            "line_evidence": "heuristic_pointer",
+            "match_kind": kind,
+        })
+        if len(out) >= _REFERENCED_BY_LIMIT:
+            break
+    return out
+
+
+def build_config_coverage(
+    scan_root: str,
+    ignore_dirs: Set[str],
+    code_texts: Dict[str, str],
+    shell_rel_paths: Set[str],
+) -> Dict[str, Any]:
+    """Classify config files; return the coverage.config block.
+
+    ``code_texts`` maps repo-relative code/shell paths to content
+    (already read for the graph). Config contents are read here for
+    config-to-config literal references — one token index over both,
+    declared in the definition. ``shell_rel_paths`` are graph shell
+    files; literal references to them from config files (Makefile
+    above all) come back as ``shell_references``.
+    """
+    rel_files = discover_config_files(scan_root, ignore_dirs)
+
+    config_texts: Dict[str, str] = {}
+    for rel in rel_files:
+        try:
+            with open(os.path.join(scan_root, rel), encoding="utf-8",
+                      errors="ignore") as handle:
+                config_texts[rel] = handle.read()
+        except OSError:
+            config_texts[rel] = ""
+
+    texts = dict(code_texts)
+    texts.update(config_texts)
+    index = _token_index(texts)
+
+    items: List[Dict[str, Any]] = []
+    counts = {
+        "platform_convention": 0,
+        "literal_referenced": 0,
+        "unreferenced": 0,
+        "excluded_lockfile": 0,
+    }
+    test_fixture = 0
+    generated_like = 0
+    for rel in rel_files:
+        base = rel.rsplit("/", 1)[-1]
+        segments = rel.split("/")[:-1]
+        tags: List[str] = []
+        if base.endswith(".json") and _TEST_DIR_SEGMENTS.intersection(segments):
+            tags.append("test_fixture")
+            test_fixture += 1
+        if _GENERATED_SEGMENTS.intersection(segments):
+            tags.append("generated_like")
+            generated_like += 1
+        item: Dict[str, Any] = {"file": rel}
+        if tags:
+            item["tags"] = tags
+        if base in LOCKFILE_NAMES:
+            item["class"] = "excluded_lockfile"
+            item["reason"] = "excluded_config:lockfile"
+            counts["excluded_lockfile"] += 1
+        else:
+            platform = _platform_convention(rel)
+            if platform:
+                item["class"] = "platform_convention"
+                item["subclass"] = platform["subclass"]
+                item["referenced_by"] = platform["referenced_by"]
+                counts["platform_convention"] += 1
+            else:
+                hits = _literal_hits(rel, index, exclude={rel})
+                if hits:
+                    item["class"] = "literal_referenced"
+                    item["referenced_by"] = hits
+                    counts["literal_referenced"] += 1
+                else:
+                    item["class"] = "unreferenced_config"
+                    counts["unreferenced"] += 1
+        items.append(item)
+
+    # Makefile/config literal references to graph shell scripts:
+    # raises a shell entrypoint candidate to referenced (B1 limit).
+    shell_references: Dict[str, List[Dict[str, Any]]] = {}
+    config_index = _token_index(config_texts)
+    for rel in sorted(shell_rel_paths):
+        hits = _literal_hits(rel, config_index, exclude=set())
+        if hits:
+            shell_references[rel] = hits
+
+    discovered = len(rel_files)
+    return {
+        "definition": (
+            "config files (.json/.yaml/.yml/.toml, Makefile, "
+            ".github/workflows/*.yml) are not code: outside the "
+            "files_discovered invariant, never graph nodes, never "
+            "orphans. Own invariant: discovered = "
+            "platform_convention + literal_referenced + "
+            "unreferenced + excluded_lockfile. platform_convention "
+            "is read by a platform/build tool by convention "
+            "(package.json, tsconfig*.json, Makefile, workflow "
+            "YAML); literal_referenced means the path/basename "
+            "appears as a literal token in code, shell, or another "
+            "config file (config-to-config included; file:line is "
+            "a heuristic pointer, not proof of loading; each hit "
+            "is labeled match_kind path — full/suffix relative "
+            "path mentioned, stronger — or basename_only — bare "
+            "name, weaker; a generic basename such as config.json, "
+            "settings.yaml, index.json, or model.json only counts "
+            "on a path match, a bare generic name never makes a "
+            "file literal_referenced); "
+            "unreferenced_config has neither — references from "
+            "outside the repo (CI services, editors, operators) "
+            "are not visible, so it is inventory at attention "
+            "none, not a dead-file claim. Lockfiles are excluded "
+            "with reason excluded_config:lockfile. test_fixture "
+            "(JSON under test dirs) and generated_like "
+            "(dist/build/out segment) are tags counted separately, "
+            "not invariant classes. Ignore dirs match code "
+            "discovery except .github/workflows, walked "
+            "deliberately."
+        ),
+        "discovered": discovered,
+        "platform_convention": counts["platform_convention"],
+        "literal_referenced": counts["literal_referenced"],
+        "unreferenced": counts["unreferenced"],
+        "excluded_lockfile": counts["excluded_lockfile"],
+        "excluded_config": counts["excluded_lockfile"],
+        "test_fixture": test_fixture,
+        "generated_like": generated_like,
+        "items": items[:_ITEMS_LIMIT],
+        "items_returned": min(len(items), _ITEMS_LIMIT),
+        "items_truncated": len(items) > _ITEMS_LIMIT,
+        "shell_references": shell_references,
+    }
