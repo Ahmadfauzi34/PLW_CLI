@@ -45,12 +45,14 @@ MATRIX_LANGUAGE_EXTENSIONS = {
     ".mts": "typescript",
     ".cts": "typescript",
     ".kt": "kotlin",
+    ".sh": "shell",
+    ".bash": "shell",
 }
 # Languages the stable topology graph covers without any engine.
-# This must mirror SOURCE_EXTENSIONS (JS + Kotlin + Rust); it is a
-# contract constant — the dynamic-context gate itself keys off
-# ENGINE_LANGUAGES below.
-STABLE_TOPOLOGY_LANGUAGES = {"javascript", "jsx", "typescript", "tsx", "python", "kotlin", "rust"}
+# This must mirror SOURCE_EXTENSIONS (JS + Kotlin + Rust + shell);
+# it is a contract constant — the dynamic-context gate itself keys
+# off ENGINE_LANGUAGES below.
+STABLE_TOPOLOGY_LANGUAGES = {"javascript", "jsx", "typescript", "tsx", "python", "kotlin", "rust", "shell"}
 # Languages whose structural questions need the tree-sitter engine.
 # Kotlin and Rust sit in both sets on purpose: the stable graph covers
 # their imports, but defs/callers/related need the engine (G6: the

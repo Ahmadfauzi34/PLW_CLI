@@ -69,6 +69,8 @@ from language_semantics import (
     cli_entrypoint_candidate as _cli_entrypoint_candidate,
     parse_kotlin_imports as _parse_kotlin_imports,
     parse_python_imports,
+    parse_shell_references as _parse_shell_references,
+    shell_entrypoint_candidate as _shell_entrypoint_candidate,
     python_parse_failed as _python_parse_failed,
     parse_rust_imports as _parse_rust_imports,
     pick_preferred_entrypoint as _pick_preferred_entrypoint,
@@ -231,6 +233,8 @@ def _find_semantic_usages(
 
 def parse_imports_with_nature(content: str, file_path: str = "") -> List[Dict[str, Any]]:
     lang = source_language(file_path)
+    if lang == "shell":
+        return _parse_shell_references(content)
     if lang == "python":
         return parse_python_imports(content)
     if lang == "kotlin":
@@ -408,6 +412,8 @@ def _detect_entrypoint(filename: str) -> Tuple[bool, str, float]:
 
 def _classify_node(file_path: str, content: str) -> str:
     lower_path = file_path.lower()
+    if lower_path.endswith((".sh", ".bash")):
+        return "ShellScript"
     if ".service." in lower_path or "@Injectable" in content:
         return "Service"
     if ".component." in lower_path or "@Component" in content:
@@ -1464,9 +1470,13 @@ def _build_node_metadata_table(
             if fp in pkg_entrypoints
             else (False, "none", 0.0)
         )
+        # Shell files: shebang/executable is a candidate signal
+        # (annotated later), never a declared entrypoint — a dead
+        # install.sh must stay readable as unproven.
         shebang_ep = (
             (True, "cli_shebang", 0.85)
             if _has_cli_shebang(content)
+            and not fp.lower().endswith((".sh", ".bash"))
             else (False, "none", 0.0)
         )
         config_ep = (
@@ -2071,6 +2081,45 @@ def _resolve_alias_import(
         })
 
 
+def _resolve_shell_import(
+    state: _ImportResolutionState,
+    fp: str,
+    item: Dict[str, Any],
+    resolved_targets: List[str],
+) -> None:
+    """Resolve one certain script_reference; dynamic paths stay candidates.
+
+    Shell resolves relative paths against the process cwd, which a
+    static graph cannot know: try the referencing script's directory
+    first (the ``source``/dirname convention), then the scan root
+    (the repo-root cwd convention). Dynamic-basename items record
+    nothing here — ``_shell_dynamic_ambiguous_edges`` labels them
+    after certain edges are known.
+    """
+    if item.get("shell_dynamic_basename"):
+        return
+    raw_import = item["raw_import"]
+    nature = item.get("import_nature", "script_reference")
+    usages = item.get("semantic_usages", [])
+    candidates = [
+        _normalize_path(os.path.join(os.path.dirname(fp), raw_import)),
+        _normalize_path(os.path.join(state.scan_root_norm, raw_import)),
+    ]
+    matched = next(
+        (c for c in candidates if c in state.all_files_set and c != fp),
+        None,
+    )
+    if matched:
+        _record_resolved_edge(state, fp, matched, nature, usages, resolved_targets)
+    else:
+        state.unresolved_imports.append({
+            "importer": fp,
+            "raw_import": raw_import,
+            "reason": "shell_reference_not_found",
+            "attempted_candidates": candidates,
+        })
+
+
 _LANGUAGE_IMPORT_RESOLVERS: Dict[
     str,
     Callable[[_ImportResolutionState, str, Dict[str, Any], List[str]], None],
@@ -2078,6 +2127,7 @@ _LANGUAGE_IMPORT_RESOLVERS: Dict[
     "kotlin": _resolve_kotlin_import,
     "rust": _resolve_rust_import,
     "python": _resolve_python_import,
+    "shell": _resolve_shell_import,
 }
 
 
@@ -2515,10 +2565,10 @@ def _resolve_corpus_imports(
         resolved_targets: List[str] = []
         for item in file_imports.get(fp, []):
             raw_import = item["raw_import"]
-            if raw_import.startswith("."):
+            language = item.get("language", source_language(fp))
+            if raw_import.startswith(".") and language != "shell":
                 _resolve_relative_import(state, fp, item, resolved_targets)
                 continue
-            language = item.get("language", source_language(fp))
             resolver = _LANGUAGE_IMPORT_RESOLVERS.get(language, _resolve_alias_import)
             resolver(state, fp, item, resolved_targets)
 
@@ -2603,10 +2653,15 @@ def _annotate_ambiguous_variant_groups(
     dynamic_by: Dict[str, Set[str]] = {}
     dynamic_candidates: Dict[str, List[str]] = {}
     dynamic_reasons: Dict[str, Set[str]] = {}
+    shell_by: Dict[str, Set[str]] = {}
+    shell_candidates: Dict[str, List[str]] = {}
     for edge in ambiguous_edges:
         target = edge["target"]
         referenced_by.setdefault(target, set()).add(edge["source"])
-        if edge.get("resolution") == "ambiguous_dynamic_import_basename":
+        if edge.get("resolution") == "ambiguous_shell_dynamic_path":
+            shell_by.setdefault(target, set()).add(edge["source"])
+            shell_candidates[target] = list(edge["candidates"])
+        elif edge.get("resolution") == "ambiguous_dynamic_import_basename":
             dynamic_by.setdefault(target, set()).add(edge["source"])
             dynamic_candidates[target] = list(edge["candidates"])
             if edge.get("reason"):
@@ -2630,6 +2685,9 @@ def _annotate_ambiguous_variant_groups(
             meta["dynamic_import_reasons"] = sorted(
                 dynamic_reasons.get(target, set())
             )
+        if target in shell_by:
+            meta["shell_dynamic_candidates"] = shell_candidates[target]
+            meta["shell_dynamic_referenced_by"] = sorted(shell_by[target])
 
 
 _JS_FILE_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
@@ -2685,6 +2743,57 @@ def _dynamic_import_ambiguous_edges(
     return edges
 
 
+_SHELL_FILE_EXTENSIONS = (".sh", ".bash")
+
+
+def _shell_dynamic_ambiguous_edges(
+    all_files: List[str],
+    file_map: Dict[str, str],
+    certain_edges: List[Tuple[str, str]],
+) -> List[Dict[str, Any]]:
+    """Ambiguous candidate edges from computed shell script paths.
+
+    ``bash "$DIR/helper.sh"`` proves a same-named script runs from a
+    computed directory, not which same-named file. Every in-repo
+    file with that basename is a labeled candidate in
+    `ambiguous_edges`, outside the certain graph — even a single
+    candidate, because the computed directory may point outside the
+    repo. Targets already certain-edge targets of the same source
+    are not re-recorded as ambiguous.
+    """
+    by_basename: Dict[str, List[str]] = {}
+    for fp in all_files:
+        by_basename.setdefault(os.path.basename(fp), []).append(fp)
+    certain = set(certain_edges)
+    edges: List[Dict[str, Any]] = []
+    for fp in all_files:
+        if not fp.lower().endswith(_SHELL_FILE_EXTENSIONS):
+            continue
+        basenames = {
+            item["shell_dynamic_basename"]
+            for item in _parse_shell_references(file_map[fp])
+            if item.get("shell_dynamic_basename")
+        }
+        for basename in sorted(basenames):
+            candidates = sorted(
+                c for c in by_basename.get(basename, []) if c != fp
+            )
+            candidates = [
+                c for c in candidates if (fp, c) not in certain
+            ]
+            for target in candidates:
+                edges.append({
+                    "source": fp,
+                    "target": target,
+                    "resolution": "ambiguous_shell_dynamic_path",
+                    "reason": "dynamic_shell_path",
+                    "candidates": candidates,
+                    "raw_import": basename,
+                    "import_nature": "script_reference",
+                })
+    return edges
+
+
 def _annotate_entrypoint_candidates(
     all_files: List[str],
     file_map: Dict[str, str],
@@ -2694,10 +2803,12 @@ def _annotate_entrypoint_candidates(
 
     Only fan_in=0 non-entrypoint non-test files: an imported file's
     argv read or top-level call is library behavior. The result is a
-    declared candidate class, not an entrypoint claim.
+    declared candidate class, not an entrypoint claim. Shell files
+    join with their own signal: shebang and/or executable bit.
     """
     for fp in all_files:
-        if not fp.lower().endswith(_JS_FILE_EXTENSIONS):
+        is_shell = fp.lower().endswith(_SHELL_FILE_EXTENSIONS)
+        if not is_shell and not fp.lower().endswith(_JS_FILE_EXTENSIONS):
             continue
         meta = node_metadata[fp]
         if (
@@ -2706,7 +2817,12 @@ def _annotate_entrypoint_candidates(
             or meta.get("is_test")
         ):
             continue
-        reason = _cli_entrypoint_candidate(file_map[fp])
+        if is_shell:
+            reason = _shell_entrypoint_candidate(
+                file_map[fp], os.access(fp, os.X_OK)
+            )
+        else:
+            reason = _cli_entrypoint_candidate(file_map[fp])
         if reason:
             meta["entrypoint_candidate"] = reason
 
@@ -2724,6 +2840,8 @@ def _finalize_edge_metadata(
         natures = resolved_edge_natures.get(edge, [])
         if "runtime" in natures:
             nature = "runtime"
+        elif "script_reference" in natures:
+            nature = "script_reference"
         elif "type_only" in natures:
             nature = "type_only"
         elif "same_package" in natures:
@@ -3024,6 +3142,9 @@ def build_shared_graph(
     resolution_state.ambiguous_edges.extend(
         _dynamic_import_ambiguous_edges(all_files, file_map, edges)
     )
+    resolution_state.ambiguous_edges.extend(
+        _shell_dynamic_ambiguous_edges(all_files, file_map, edges)
+    )
     _annotate_variant_shadows(node_metadata, kotlin_index)
     _annotate_ambiguous_variant_groups(
         node_metadata, resolution_state.ambiguous_edges
@@ -3074,6 +3195,7 @@ def build_shared_graph(
             "runtime_edge_count": sum(1 for (u, v) in edges if edge_natures.get(f"{u} -> {v}", "runtime") == "runtime"),
             "type_only_edge_count": sum(1 for (u, v) in edges if edge_natures.get(f"{u} -> {v}", "runtime") == "type_only"),
             "same_package_edge_count": sum(1 for (u, v) in edges if edge_natures.get(f"{u} -> {v}", "runtime") == "same_package"),
+            "script_reference_edge_count": sum(1 for (u, v) in edges if edge_natures.get(f"{u} -> {v}", "runtime") == "script_reference"),
             "total_boundaries": len(boundaries),
             "total_type_shapes": sum(len(v) for v in type_shapes.values()),
             "total_unresolved": len(resolution_state.unresolved_imports),

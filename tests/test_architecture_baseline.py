@@ -197,7 +197,10 @@ class ArchitectureBaselineTests(ArchitectureBaselineCase):
         self.assertFalse(language_semantics.is_python_type_checking_guard(mod_other.body[0].test))
 
     def test_shared_graph_language_resolvers_and_snapshot_parity(self) -> None:
-        self.assertEqual(set(_LANGUAGE_IMPORT_RESOLVERS), {"kotlin", "rust", "python"})
+        self.assertEqual(
+            set(_LANGUAGE_IMPORT_RESOLVERS),
+            {"kotlin", "rust", "python", "shell"},
+        )
 
         poly = self._tmp / "polyglot_repo"
         poly.mkdir(parents=True)

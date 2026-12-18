@@ -87,7 +87,9 @@ ANALYZER_REGISTRY: Dict[str, Dict[str, Any]] = {}
 # ambiguous candidates; bump invalidates caches written without them.
 # v5: dynamic-import candidates carry evidence reasons
 # (dynamic_import vs path_composition_only).
-ANALYZER_ENGINE_SCHEMA_VERSION = "analyzer-engine-v5"
+# v6: shell source class (.sh/.bash discovered, script_reference
+# edges, shell entrypoint candidates, dynamic shell-path candidates).
+ANALYZER_ENGINE_SCHEMA_VERSION = "analyzer-engine-v6"
 
 
 def register_analyzer(name: str, fn: Any, description: str, category: str, available: bool = True) -> None:
@@ -107,6 +109,7 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
     variant_shadows = []
     variant_group_referenced = []
     dynamic_import_candidates = []
+    shell_dynamic_candidates = []
     inventory = []
 
     for fp, meta in metadata.items():
@@ -135,6 +138,22 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
                         "dynamic_import_referenced_by"
                     ],
                     "reasons": meta.get("dynamic_import_reasons", []),
+                })
+            if meta.get("shell_dynamic_referenced_by"):
+                # Computed shell path (bash "$DIR/x.sh"): potential
+                # reference recorded regardless of class below,
+                # liveness unproven — same contract as dynamic
+                # import candidates.
+                shell_dynamic_candidates.append({
+                    "file": fp,
+                    "status": "potential_unproven",
+                    "candidates": meta.get(
+                        "shell_dynamic_candidates", []
+                    ),
+                    "referenced_by": meta[
+                        "shell_dynamic_referenced_by"
+                    ],
+                    "reasons": ["dynamic_shell_path"],
                 })
             if meta.get("variant_group_referenced_by"):
                 # Variant group referenced, per-variant liveness
@@ -170,9 +189,10 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
                 continue
             if meta.get("entrypoint_candidate"):
                 # CLI content signal (top-level argv+usage/guard, or
-                # top-level main call without exports) with no
-                # importer: declared candidate inventory, not an
-                # entrypoint claim and not an orphan finding.
+                # top-level main call without exports) or shell
+                # shebang/executable signal, with no importer:
+                # declared candidate inventory, not an entrypoint
+                # claim and not an orphan finding.
                 inventory.append({
                     "type": "entrypoint_candidate",
                     "file": fp,
@@ -180,17 +200,19 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
                     "fan_in": 0,
                     "observation": (
                         f"File '{fp}' has fan_in=0 and is not a "
-                        f"declared entrypoint, but carries a CLI "
-                        f"content signal ({meta['entrypoint_candidate']})."
+                        f"declared entrypoint, but carries an "
+                        f"entrypoint signal ({meta['entrypoint_candidate']})."
                         f" Entrypoint candidacy is unproven; nothing "
                         f"in-repo imports it."
                     ),
                 })
                 continue
-            if meta.get("dynamic_import_referenced_by"):
-                # Dynamic-import basename candidate: potential
-                # reference recorded above, liveness unproven —
-                # not an orphan finding, not clean-live either.
+            if meta.get("dynamic_import_referenced_by") or meta.get(
+                "shell_dynamic_referenced_by"
+            ):
+                # Dynamic basename candidate: potential reference
+                # recorded above, liveness unproven — not an
+                # orphan finding, not clean-live either.
                 continue
             findings.append({
                 "type": "unreferenced_file",
@@ -207,6 +229,7 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
     variant_shadows.sort(key=lambda s: s["file"])
     variant_group_referenced.sort(key=lambda s: s["file"])
     dynamic_import_candidates.sort(key=lambda s: s["file"])
+    shell_dynamic_candidates.sort(key=lambda s: s["file"])
 
     return {
         "analyzer": "topo.orphan",
@@ -217,6 +240,7 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
             "variant_shadow_suppressed": variant_shadows,
             "variant_group_referenced": variant_group_referenced,
             "dynamic_import_candidates": dynamic_import_candidates,
+            "shell_dynamic_candidates": shell_dynamic_candidates,
         },
     }
 
