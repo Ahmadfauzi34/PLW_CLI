@@ -34,6 +34,13 @@ Classification is layered, strongest evidence first:
   the repo (CI services, editors, operators, other repos) are not
   visible here, so unreferenced is not a dead-file claim.
 
+The token index storage cap (64 hits per token) can drop eligible
+mentions of a common token. A config whose consulted token bucket
+dropped hits carries ``bucket_truncated: true`` (totaled in
+``bucket_truncated_count``): its ``referenced_by`` may be
+incomplete, and an ``unreferenced_config`` so marked may be false
+— the possibly-false reading stays visible instead of silent.
+
 Tags (counted separately, not invariant classes): ``test_fixture``
 for JSON under test directories, ``generated_like`` for paths with
 a ``dist``/``build``/``out`` segment. Ignore dirs match code
@@ -78,6 +85,17 @@ _GENERIC_BASENAME_STEMS = frozenset({
 })
 _ITEMS_LIMIT = 500
 _REFERENCED_BY_LIMIT = 5
+# Token-index storage bounds. The output cap above is applied in
+# _literal_hits AFTER the self-exclude, so index storage must not
+# let one file's self-mentions fill the bucket before a real
+# referrer is seen (review 0.2.60: a/custom.json mentioning itself
+# 6 times crowded out src/main.ts and read unreferenced). Per-file
+# cap keeps any single file (self above all) to 2 stored hits per
+# token; the per-token total cap keeps a common token's bucket
+# bounded regardless of corpus size — memory per token is at most
+# _TOKEN_HITS_TOTAL_LIMIT (file, line) pairs.
+_TOKEN_HITS_PER_FILE_LIMIT = 2
+_TOKEN_HITS_TOTAL_LIMIT = 64
 
 
 def _normalize(path: str) -> str:
@@ -155,11 +173,26 @@ def _normalize_token(token: str) -> str:
     return token
 
 
-def _token_index(
+def _token_index_with_truncation(
     texts: Dict[str, str],
-) -> Dict[str, List[Tuple[str, int]]]:
-    """Path-like literal token -> [(file, line)] over given texts."""
+) -> Tuple[Dict[str, List[Tuple[str, int]]], Set[str]]:
+    """Token index plus the tokens whose bucket dropped hits.
+
+    Storage is bounded per file and per token (see the constants):
+    a file mentioning a token on many lines — a config naming
+    itself above all — stores at most _TOKEN_HITS_PER_FILE_LIMIT
+    hits, so it cannot crowd a later real referrer out of the
+    bucket before _literal_hits excludes self and caps output.
+
+    A token is reported truncated only when an otherwise-eligible
+    hit (not a duplicate, within the per-file cap) was dropped
+    because the per-token total cap was already full. A bucket
+    that merely reaches the cap, or a single file exceeding its
+    per-file cap, is not truncation: no evidence was lost.
+    """
     index: Dict[str, List[Tuple[str, int]]] = {}
+    per_file: Dict[str, Dict[str, int]] = {}
+    truncated: Set[str] = set()
     for path in sorted(texts):
         for lineno, line in enumerate(texts[path].splitlines(), 1):
             for raw in _TOKEN_RE.findall(line):
@@ -167,9 +200,52 @@ def _token_index(
                 if not token or "/" not in token and "." not in token:
                     continue
                 hits = index.setdefault(token, [])
-                if len(hits) < _REFERENCED_BY_LIMIT and (path, lineno) not in hits:
-                    hits.append((path, lineno))
+                counts = per_file.setdefault(token, {})
+                if counts.get(path, 0) >= _TOKEN_HITS_PER_FILE_LIMIT:
+                    continue
+                if (path, lineno) in hits:
+                    continue
+                if len(hits) >= _TOKEN_HITS_TOTAL_LIMIT:
+                    truncated.add(token)
+                    continue
+                hits.append((path, lineno))
+                counts[path] = counts.get(path, 0) + 1
+    return index, truncated
+
+
+def _token_index(
+    texts: Dict[str, str],
+) -> Dict[str, List[Tuple[str, int]]]:
+    """Path-like literal token -> [(file, line)] over given texts."""
+    index, _truncated = _token_index_with_truncation(texts)
     return index
+
+
+def _bucket_truncated(rel: str, truncated: Set[str]) -> bool:
+    """True when a token _literal_hits consults for rel truncated.
+
+    Mirrors the consulted set exactly: ``./rel``, ``rel``, suffix
+    paths of rel, and — for a non-generic basename only — the bare
+    name and ``./name``. A generic basename's bare token is never
+    consulted (it cannot count), so its truncation does not mark
+    the config: no counted evidence was lost.
+    """
+    if not truncated:
+        return False
+    base = rel.rsplit("/", 1)[-1]
+    consulted = {"./" + rel, rel}
+    if not _is_generic_basename(base):
+        consulted.add(base)
+        consulted.add("./" + base)
+    if consulted.intersection(truncated):
+        return True
+    if "/" in rel:
+        for token in truncated:
+            suffix = token[2:] if token.startswith("./") else token
+            if suffix != rel and suffix != base and "/" in suffix \
+                    and rel.endswith("/" + suffix):
+                return True
+    return False
 
 
 def _is_generic_basename(base: str) -> bool:
@@ -260,7 +336,7 @@ def build_config_coverage(
 
     texts = dict(code_texts)
     texts.update(config_texts)
-    index = _token_index(texts)
+    index, truncated_tokens = _token_index_with_truncation(texts)
 
     items: List[Dict[str, Any]] = []
     counts = {
@@ -271,6 +347,7 @@ def build_config_coverage(
     }
     test_fixture = 0
     generated_like = 0
+    bucket_truncated_count = 0
     for rel in rel_files:
         base = rel.rsplit("/", 1)[-1]
         segments = rel.split("/")[:-1]
@@ -304,6 +381,13 @@ def build_config_coverage(
                 else:
                     item["class"] = "unreferenced_config"
                     counts["unreferenced"] += 1
+                if _bucket_truncated(rel, truncated_tokens):
+                    # Evidence search hit the storage cap: the
+                    # referenced_by list may be incomplete, and an
+                    # unreferenced reading may be false. Mark it
+                    # rather than letting the cap decide silently.
+                    item["bucket_truncated"] = True
+                    bucket_truncated_count += 1
         items.append(item)
 
     # Makefile/config literal references to graph shell scripts:
@@ -335,7 +419,16 @@ def build_config_coverage(
             "name, weaker; a generic basename such as config.json, "
             "settings.yaml, index.json, or model.json only counts "
             "on a path match, a bare generic name never makes a "
-            "file literal_referenced); "
+            "file literal_referenced; self-mentions never count "
+            "and cannot crowd out a real referrer — the token "
+            "index stores at most 2 hits per file per token and "
+            "64 hits per token, and referenced_by is capped at 5 "
+            "only after self is excluded; a config whose consulted "
+            "token bucket dropped hits at the 64 cap carries "
+            "bucket_truncated: true, totaled in "
+            "bucket_truncated_count — its referenced_by may be "
+            "incomplete and an unreferenced_config so marked may "
+            "be false); "
             "unreferenced_config has neither — references from "
             "outside the repo (CI services, editors, operators) "
             "are not visible, so it is inventory at attention "
@@ -355,6 +448,7 @@ def build_config_coverage(
         "excluded_config": counts["excluded_lockfile"],
         "test_fixture": test_fixture,
         "generated_like": generated_like,
+        "bucket_truncated_count": bucket_truncated_count,
         "items": items[:_ITEMS_LIMIT],
         "items_returned": min(len(items), _ITEMS_LIMIT),
         "items_truncated": len(items) > _ITEMS_LIMIT,

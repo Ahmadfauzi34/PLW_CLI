@@ -91,7 +91,9 @@ ANALYZER_REGISTRY: Dict[str, Dict[str, Any]] = {}
 # edges, shell entrypoint candidates, dynamic shell-path candidates).
 # v7: config class (coverage.config, unreferenced_config inventory,
 # config_referenced shell rows).
-ANALYZER_ENGINE_SCHEMA_VERSION = "analyzer-engine-v7"
+# v8: unreferenced_config inventory rows carry bucket_truncated
+# when the config token bucket dropped hits at the storage cap.
+ANALYZER_ENGINE_SCHEMA_VERSION = "analyzer-engine-v8"
 
 
 def register_analyzer(name: str, fn: Any, description: str, category: str, available: bool = True) -> None:
@@ -250,7 +252,7 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
     # visible, so this is not a dead-file claim.
     for item in ((shared_graph.get("coverage") or {}).get("config") or {}).get("items") or []:
         if item.get("class") == "unreferenced_config":
-            inventory.append({
+            row = {
                 "type": "unreferenced_config",
                 "file": item["file"],
                 "reason": "no_platform_convention_or_literal_reference",
@@ -261,7 +263,19 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
                     f"References from outside the repo are not "
                     f"visible; not a dead-file claim."
                 ),
-            })
+            }
+            if item.get("bucket_truncated"):
+                # The token bucket dropped hits at the storage
+                # cap, so a literal reference may have been
+                # crowded out: possibly-false stays visible.
+                row["bucket_truncated"] = True
+                row["observation"] += (
+                    " Its token bucket truncated at the storage "
+                    "cap, so a literal reference may have been "
+                    "crowded out — this unreferenced reading may "
+                    "be false."
+                )
+            inventory.append(row)
     inventory.sort(key=lambda f: (f["file"], f["type"]))
     findings.sort(key=lambda f: f["file"])
     variant_shadows.sort(key=lambda s: s["file"])

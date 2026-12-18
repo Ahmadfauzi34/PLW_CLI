@@ -278,15 +278,21 @@ def _format_check_output(result: Dict[str, Any], as_json: bool = False) -> None:
         )
     _config_cov = coverage.get("config") or {}
     if _config_cov.get("discovered"):
+        _bucket_truncated = _config_cov.get("bucket_truncated_count") or 0
         print(
             "# Config: discovered {d} = platform {p} + literal {l} + "
-            "unreferenced {u} + excluded lockfile {x} "
+            "unreferenced {u} + excluded lockfile {x}{t} "
             "(outside code invariant; detail: coverage.config)".format(
                 d=_config_cov.get("discovered", "?"),
                 p=_config_cov.get("platform_convention", "?"),
                 l=_config_cov.get("literal_referenced", "?"),
                 u=_config_cov.get("unreferenced", "?"),
                 x=_config_cov.get("excluded_lockfile", "?"),
+                t=(
+                    f" | bucket_truncated {_bucket_truncated} "
+                    "(token cap dropped hits; unreferenced may be false)"
+                    if _bucket_truncated else ""
+                ),
             )
         )
     _type_only_sccs = summary.get("type_only_cyclic_sccs")

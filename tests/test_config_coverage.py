@@ -5,7 +5,12 @@ import os
 import tempfile
 import unittest
 
-from core.config_coverage import build_config_coverage
+from core.config_coverage import (
+    build_config_coverage,
+    _token_index,
+    _TOKEN_HITS_PER_FILE_LIMIT,
+    _TOKEN_HITS_TOTAL_LIMIT,
+)
 from core.shared_graph import build_shared_graph, DEFAULT_IGNORE_DIRS
 from core.analyzer_registry import analyze_orphan
 
@@ -165,6 +170,120 @@ class ConfigCoverageTests(unittest.TestCase):
             # Same rule for shell references: bare generic main.sh in
             # the Makefile does not raise scripts/main.sh.
             self.assertNotIn("scripts/main.sh", block["shell_references"])
+
+
+    def test_self_mentions_do_not_crowd_out_referrer(self):
+        # Review 0.2.60 repro, exact: a/custom.json mentions itself
+        # on 6 lines; src/main.ts mentions the bare basename. The
+        # old index capped storage at 5 before self-exclude, so the
+        # bucket held only self-hits and the file read unreferenced.
+        with tempfile.TemporaryDirectory() as root:
+            _write(root, "a/custom.json",
+                   "".join('{"self": "custom.json"}\n' for _ in range(6)))
+            block = build_config_coverage(
+                root, set(DEFAULT_IGNORE_DIRS),
+                {"src/main.ts": "load('custom.json')\n"}, set(),
+            )
+            by_file = {i["file"]: i for i in block["items"]}
+            self.assertEqual(by_file["a/custom.json"]["class"],
+                             "literal_referenced")
+            self.assertEqual(
+                [h["file"] for h in by_file["a/custom.json"]["referenced_by"]],
+                ["src/main.ts"],
+            )
+            self.assertEqual(
+                by_file["a/custom.json"]["referenced_by"][0]["match_kind"],
+                "basename_only",
+            )
+
+    def test_self_mentions_path_reference_still_survives(self):
+        # The path-shaped reference was never broken (different
+        # token); pin it so the storage change cannot regress it.
+        with tempfile.TemporaryDirectory() as root:
+            _write(root, "a/custom.json",
+                   "".join('{"self": "custom.json"}\n' for _ in range(6)))
+            block = build_config_coverage(
+                root, set(DEFAULT_IGNORE_DIRS),
+                {"src/main.ts": "load('../a/custom.json')\n"}, set(),
+            )
+            by_file = {i["file"]: i for i in block["items"]}
+            self.assertEqual(by_file["a/custom.json"]["class"],
+                             "literal_referenced")
+            self.assertEqual(
+                by_file["a/custom.json"]["referenced_by"][0]["file"],
+                "src/main.ts",
+            )
+            self.assertEqual(
+                by_file["a/custom.json"]["referenced_by"][0]["match_kind"],
+                "path",
+            )
+
+    def test_token_index_storage_bounded(self):
+        # Memory bound declared: per file per token, and per token
+        # total, regardless of mention count.
+        texts = {
+            f"f{i:03d}.ts": "x = 'custom.json'\n" * 10
+            for i in range(100)
+        }
+        hits = _token_index(texts)["custom.json"]
+        self.assertLessEqual(len(hits), _TOKEN_HITS_TOTAL_LIMIT)
+        per_file = {}
+        for path, _lineno in hits:
+            per_file[path] = per_file.get(path, 0) + 1
+        self.assertTrue(
+            all(n <= _TOKEN_HITS_PER_FILE_LIMIT for n in per_file.values())
+        )
+        # Diversity survives the bound: many files represented, not
+        # one file filling the bucket.
+        self.assertGreater(len(per_file), 10)
+
+    def test_bucket_truncated_marker_common_token(self):
+        # Review note: a common token mentioned by >64 eligible
+        # hits drops mentions at the storage cap. The config whose
+        # consulted token truncated carries bucket_truncated, so
+        # incomplete evidence (and a possibly-false unreferenced
+        # reading) stays visible instead of silent.
+        with tempfile.TemporaryDirectory() as root:
+            _write(root, "a/custom.json", "{}\n")
+            code = {
+                f"src/f{i:03d}.ts": "load('custom.json')\n" * 2
+                for i in range(40)  # 80 eligible hits, cap 64
+            }
+            block = build_config_coverage(
+                root, set(DEFAULT_IGNORE_DIRS), code, set(),
+            )
+            by_file = {i["file"]: i for i in block["items"]}
+            self.assertEqual(by_file["a/custom.json"]["class"],
+                             "literal_referenced")
+            self.assertTrue(by_file["a/custom.json"]["bucket_truncated"])
+            self.assertEqual(block["bucket_truncated_count"], 1)
+            self.assertIn("bucket_truncated", block["definition"])
+
+    def test_bucket_not_truncated_at_exact_cap_or_generic_bare(self):
+        with tempfile.TemporaryDirectory() as root:
+            _write(root, "a/custom.json", "{}\n")
+            _write(root, "cfg/config.json", "{}\n")
+            code = {
+                # Exactly 64 eligible hits: bucket full, nothing
+                # dropped, no marker.
+                **{f"src/f{i:03d}.ts": "load('custom.json')\n" * 2
+                   for i in range(32)},
+                # Generic bare token truncates, but a bare generic
+                # name is never consulted for cfg/config.json, so
+                # no counted evidence was lost: no marker, and the
+                # unreferenced reading stands unmarked.
+                **{f"src/g{i:03d}.ts": "load('config.json')\n" * 2
+                   for i in range(40)},
+            }
+            block = build_config_coverage(
+                root, set(DEFAULT_IGNORE_DIRS), code, set(),
+            )
+            by_file = {i["file"]: i for i in block["items"]}
+            self.assertNotIn("bucket_truncated", by_file["a/custom.json"])
+            self.assertEqual(by_file["cfg/config.json"]["class"],
+                             "unreferenced_config")
+            self.assertNotIn("bucket_truncated", by_file["cfg/config.json"])
+            self.assertEqual(block["bucket_truncated_count"], 0)
 
 
 if __name__ == "__main__":
