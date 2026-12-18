@@ -65,8 +65,12 @@ STUB_SOURCE = textwrap.dedent(
              "callee": "nav.orderTarget", "text": "nav.orderTarget()"},
             {"path": "e.kt", "line": 51, "caller": "ParentCert",
              "callee": "orderTarget", "text": "orderTarget()"},
-            {"path": "e.kt", "line": 52, "caller": "ParentCertAlt",
-             "callee": "orderTarget", "text": "orderTarget()"},
+        ],
+        "tieTarget": [
+            {"path": "e.kt", "line": 55, "caller": "ParentCert",
+             "callee": "tieTarget", "text": "tieTarget()"},
+            {"path": "e.kt", "line": 56, "caller": "ParentCertAlt",
+             "callee": "tieTarget", "text": "tieTarget()"},
         ],
         "ParentPot": [
             {"path": "f.kt", "line": 60, "caller": "Shared",
@@ -92,9 +96,10 @@ STUB_SOURCE = textwrap.dedent(
     }
     if os.environ.get("AFFECTED_ORDER") == "reverse":
         CALLS["orderTarget"] = list(reversed(CALLS["orderTarget"]))
+        CALLS["tieTarget"] = list(reversed(CALLS["tieTarget"]))
     DEFS = {"target": 1, "Alpha": 2, "Beta": 1, "run": 1, "Gamma": 1,
             "orderTarget": 1, "ParentPot": 1, "ParentCert": 1,
-            "ParentCertAlt": 1, "Shared": 1, "lifeTarget": 1, "onCreate": 5}
+            "ParentCertAlt": 1, "tieTarget": 1, "Shared": 1, "lifeTarget": 1, "onCreate": 5}
     if "--callers" in args:
         names = args[args.index("--callers") + 1].split(",")
         rows = [dict(r) for n in names for r in CALLS.get(n, [])]
@@ -270,7 +275,7 @@ class AffectedTestCase(unittest.TestCase):
         for order in ("forward", "reverse"):
             with mock.patch.dict(os.environ,
                                  {"AFFECTED_ORDER": order}):
-                out = self.affected(query="orderTarget", depth=2)
+                out = self.affected(query="tieTarget", depth=2)
             eng = out["engine_result"]
             nodes = {n["symbol"]: n for n in eng["nodes"]}
             self.assertEqual(nodes["Shared"]["certainty"], "certain")
@@ -311,7 +316,7 @@ class AffectedTestCase(unittest.TestCase):
             self.assertEqual(shared["line"], 70)
             self.assertEqual(shared["impact_path"],
                              ["orderTarget", "ParentCert", "Shared"])
-            self.assertEqual(eng["observed_edge_count"], 2)
+            self.assertEqual(eng["observed_edge_count"], 1)
             results.append((
                 shared["via"], shared["path"], shared["line"],
                 shared["impact_path"], eng["observed_edge_count"],
