@@ -92,7 +92,7 @@ class ConfigCoverageTests(unittest.TestCase):
                 ".postcssrc.js", "detekt.yml", "detekt-formatting.yml",
                 "gradle.properties", "gradle/module.properties",
             ):
-                _write(root, rel, "{}\\n")
+                _write(root, rel, "{}\n")
             block = build_config_coverage(
                 root, set(DEFAULT_IGNORE_DIRS), {}, set(),
             )
