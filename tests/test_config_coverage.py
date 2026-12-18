@@ -91,6 +91,13 @@ class ConfigCoverageTests(unittest.TestCase):
                 "angular.json", ".postcssrc", ".postcssrc.json",
                 ".postcssrc.js", "detekt.yml", "detekt-formatting.yml",
                 "gradle.properties", "gradle/module.properties",
+                "android/gradle/wrapper/gradle-wrapper.properties",
+                "gradle/gradle-daemon-jvm.properties",
+                "app/src/main/res/resources.properties",
+                "host/.oxlintrc.json", "pnpm-workspace.yaml",
+                "config/resources.properties",
+                "gradle-wrapper.properties",
+                "app/src/main/res/other.properties",
             ):
                 _write(root, rel, "{}\n")
             block = build_config_coverage(
@@ -105,6 +112,13 @@ class ConfigCoverageTests(unittest.TestCase):
                 "detekt.yml": "build:detekt",
                 "detekt-formatting.yml": "build:detekt",
                 "gradle.properties": "build:gradle",
+                "android/gradle/wrapper/gradle-wrapper.properties":
+                    "build:gradle",
+                "gradle/gradle-daemon-jvm.properties": "build:gradle",
+                "app/src/main/res/resources.properties":
+                    "build:android",
+                "host/.oxlintrc.json": "build:oxlint",
+                "pnpm-workspace.yaml": "build:pnpm",
             }
             for rel, referenced_by in expected.items():
                 with self.subTest(file=rel):
@@ -118,6 +132,28 @@ class ConfigCoverageTests(unittest.TestCase):
             # Gradle convention.
             self.assertEqual(by_file["gradle/module.properties"]["class"],
                              "unreferenced_config")
+            # Generic basenames are path-anchored: resources.properties
+            # only counts under res/, gradle-wrapper.properties only
+            # under gradle/wrapper/. Outside those anchors they
+            # classify honestly, not as platform conventions.
+            for rel in (
+                "config/resources.properties",
+                "gradle-wrapper.properties",
+                "app/src/main/res/other.properties",
+            ):
+                with self.subTest(file=rel):
+                    self.assertEqual(by_file[rel]["class"],
+                                     "unreferenced_config")
+            # The declared definition names the same patterns the
+            # code recognizes.
+            for pattern in (
+                "gradle-daemon-jvm.properties",
+                "gradle/wrapper/gradle-wrapper.properties",
+                "res/resources.properties",
+                ".oxlintrc.json",
+                "pnpm-workspace.yaml",
+            ):
+                self.assertIn(pattern, block["definition"])
             self.assertEqual(
                 block["discovered"],
                 block["platform_convention"] + block["literal_referenced"]

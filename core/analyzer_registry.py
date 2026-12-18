@@ -93,7 +93,13 @@ ANALYZER_REGISTRY: Dict[str, Dict[str, Any]] = {}
 # config_referenced shell rows).
 # v8: unreferenced_config inventory rows carry bucket_truncated
 # when the config token bucket dropped hits at the storage cap.
-ANALYZER_ENGINE_SCHEMA_VERSION = "analyzer-engine-v8"
+# v9: platform-convention config patterns (gradle wrapper and
+# daemon-jvm properties, android res/resources.properties,
+# .oxlintrc.json, pnpm-workspace.yaml) move files out of the
+# unreferenced_config inventory. config_coverage source is not
+# part of the engine signature hash, so without this bump a
+# cached inventory keeps the old classification.
+ANALYZER_ENGINE_SCHEMA_VERSION = "analyzer-engine-v9"
 
 
 def register_analyzer(name: str, fn: Any, description: str, category: str, available: bool = True) -> None:

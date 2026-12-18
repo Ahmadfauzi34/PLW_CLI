@@ -15,8 +15,16 @@ Classification is layered, strongest evidence first:
 - ``platform_convention``: files a platform/build tool reads by
   convention — ``package.json``, ``angular.json``, ``.postcssrc*``,
   ``detekt*.yml``, ``gradle.properties``, ``tsconfig*.json``,
-  ``Makefile``, and ``.github/workflows/*.yml`` (platform subclass).
+  ``.oxlintrc.json``, ``pnpm-workspace.yaml``,
+  ``gradle-daemon-jvm.properties``,
+  ``gradle/wrapper/gradle-wrapper.properties``,
+  ``res/resources.properties``, ``Makefile``, and
+  ``.github/workflows/*.yml`` (platform subclass).
   ``referenced_by`` names the platform/build, not an in-repo importer.
+  Generic basenames stay path-anchored: ``resources.properties``
+  only counts under a ``res/`` directory (the Android resource
+  convention) and ``gradle-wrapper.properties`` only under
+  ``gradle/wrapper/``; elsewhere they classify honestly.
 - ``literal_referenced``: the config's path or basename appears as a
   literal token in code, shell, or another config file
   (config-to-config is included; it is one token index over texts
@@ -123,6 +131,20 @@ def _platform_convention(rel: str) -> Optional[Dict[str, str]]:
         return {"subclass": "build", "referenced_by": "build:angular"}
     if base == "gradle.properties":
         return {"subclass": "build", "referenced_by": "build:gradle"}
+    if base == "gradle-daemon-jvm.properties":
+        return {"subclass": "build", "referenced_by": "build:gradle"}
+    if rel == "gradle/wrapper/gradle-wrapper.properties" or rel.endswith(
+        "/gradle/wrapper/gradle-wrapper.properties"
+    ):
+        return {"subclass": "build", "referenced_by": "build:gradle"}
+    if base == ".oxlintrc.json":
+        return {"subclass": "build", "referenced_by": "build:oxlint"}
+    if base == "pnpm-workspace.yaml":
+        return {"subclass": "build", "referenced_by": "build:pnpm"}
+    parts = rel.split("/")
+    if base == "resources.properties" and len(parts) >= 2 \
+            and parts[-2] == "res":
+        return {"subclass": "build", "referenced_by": "build:android"}
     if base.startswith(".postcssrc"):
         return {"subclass": "build", "referenced_by": "build:postcss"}
     if base.startswith("detekt") and base.endswith((".yml", ".yaml")):
@@ -421,8 +443,14 @@ def build_config_coverage(
             "unreferenced + excluded_lockfile. platform_convention "
             "is read by a platform/build tool by convention "
             "(package.json, angular.json, .postcssrc*, detekt*.yml, "
-            "gradle.properties, tsconfig*.json, Makefile, workflow "
-            "YAML); literal_referenced means the path/basename "
+            "gradle.properties, gradle-daemon-jvm.properties, "
+            "gradle/wrapper/gradle-wrapper.properties, "
+            "res/resources.properties, .oxlintrc.json, "
+            "pnpm-workspace.yaml, tsconfig*.json, Makefile, "
+            "workflow YAML; resources.properties only counts "
+            "under res/ and gradle-wrapper.properties only under "
+            "gradle/wrapper/); literal_referenced means the "
+            "path/basename "
             "appears as a literal token in code, shell, or another "
             "config file (config-to-config included; file:line is "
             "a heuristic pointer, not proof of loading; each hit "
