@@ -1426,14 +1426,7 @@ def run_affected(
         "resolution_definitions": AFFECTED_RESOLUTION_DEFINITIONS,
         "skipped_generic_expansion": skipped_generic,
         "unknown_caller_sites": unknown_caller_sites,
-        "edge_kind_coverage": {
-            "calls": "produced by engine --callers (name-based)",
-            "inherits": "not produced by the engine for any "
-                        "tree-sitter language; not claimed",
-            "implements": "not produced by the engine for any "
-                          "tree-sitter language; not claimed",
-            "tree_sitter_languages": list(TREE_SITTER_LANGUAGES),
-        },
+        "edge_kind_coverage": _edge_kind_coverage(),
         "method": AFFECTED_METHOD,
         "elapsed_ms": round((time.monotonic() - started) * 1000),
     }
@@ -1445,5 +1438,313 @@ def run_affected(
             f"No structural callers of '{query}' within depth {depth}; "
             "method references/callbacks leave no call edge — check "
             f"the occurrence boundary with: plw ast callers {query}"
+        )
+    return out
+
+
+# -- Path (A2 symbol graph, shortest call path) -----------------------
+#
+# `ast path <root> A B [--depth N]` answers "how does A reach B":
+# the shortest chain A -> ... -> B over the engine's structural
+# call edges (A calls ... calls B). The walk itself runs backwards
+# from B over --callers batches (the only direction the engine
+# produces), one batch --callers plus one batch --defs per BFS
+# level, no new store. Direction is declared in the answer:
+# edges read caller -> callee, A first, B last.
+#
+# Same resolution labels as affected: a path through any
+# qualified or name_only edge is `potential`, not a proven call
+# chain; `certain` only when every edge is single_definition.
+# Among shortest paths the BFS prefers a certain one when it can
+# see it at the same depth. One shortest path is returned, with
+# `equal_length_alternatives` counting the other distinct
+# equal-length symbol chains the expanded BFS actually saw
+# (duplicate call sites on the same caller->callee pair are not
+# distinct chains); unexpanded generic/truncated branches may
+# hide more, and longer paths are not counted. When the
+# expansion cap truncates the frontier the claim drops to
+# "shortest found within expansion cap" in status and authority.
+# No path within the depth/expansion bounds is an
+# honest answer with the bounds stated, not proof of no relation:
+# method references leave no call edge. Generic/short intermediate
+# names are not expanded (declared); endpoints are always queried
+# as asked. inherits/implements are not produced by the engine
+# and not claimed, as in affected.
+
+PATH_DEFAULT_DEPTH = 4
+PATH_MAX_DEPTH = 10
+PATH_DEFAULT_CAP = 200
+PATH_METHOD = (
+    "BFS backwards from the target over engine --callers (two "
+    "batch scans per level: --callers plus --defs for target "
+    "definition counts), returning one shortest caller->callee "
+    "chain from source to target and counting the other distinct "
+    "equal-length symbol chains visible in the expanded frontier "
+    "(equal_length_alternatives; duplicate call sites on one "
+    "caller->callee pair are not distinct chains); name-based, "
+    "not type-resolved; graph_miss occurrence cross-check is "
+    "not run here"
+)
+PATH_TRUNCATED_AUTHORITY = (
+    "the expansion cap truncated the BFS frontier, so the "
+    "returned chain is only the shortest found within expansion "
+    "cap — not a claim that no other chain exists beyond the "
+    "cap; equal_length_alternatives counts only alternatives "
+    "visible inside the cap"
+)
+PATH_AUTHORITY = (
+    "the path is a name-based call-graph lead: "
+    "single_definition means exactly one definition of the "
+    "callee is visible to the engine, not proof the call points "
+    "at that symbol; a path marked potential crosses a qualified "
+    "edge (receiver type unproven) or a name_only edge and may "
+    "land on a different symbol sharing the name; certain is "
+    "only a path of single_definition edges; one shortest path "
+    "is returned and equal_length_alternatives counts the other "
+    "distinct equal-length symbol chains visible in the expanded "
+    "frontier (unexpanded generic/truncated branches may hide "
+    "more; longer paths are not counted); read the cited call "
+    "sites before claiming the chain"
+)
+
+
+def _edge_kind_coverage() -> Dict[str, Any]:
+    return {
+        "calls": "produced by engine --callers (name-based)",
+        "inherits": "not produced by the engine for any "
+                    "tree-sitter language; not claimed",
+        "implements": "not produced by the engine for any "
+                      "tree-sitter language; not claimed",
+        "tree_sitter_languages": list(TREE_SITTER_LANGUAGES),
+    }
+
+
+def run_path(
+    root: Path,
+    source: str,
+    target: str,
+    binary: Path,
+    discovered_via: str,
+    timeout_s: int,
+    depth: int = PATH_DEFAULT_DEPTH,
+    limit: Optional[int] = None,
+    cache_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Shortest call chain source -> ... -> target, bounded."""
+    if depth < 1 or depth > PATH_MAX_DEPTH:
+        raise EngineError(
+            f"depth must be between 1 and {PATH_MAX_DEPTH}")
+    cap = PATH_DEFAULT_CAP if limit is None else limit
+    if cap < 0:
+        raise EngineError("limit must be >= 0")
+    started = time.monotonic()
+    engine = engine_status(binary, discovered_via, cache_dir)
+    # node -> (depth from target, certainty, parent edge to callee)
+    visited: Dict[str, Tuple[int, str, Optional[Dict[str, Any]]]] = {
+        target: (0, "certain", None)}
+    # Distinct shortest symbol chains to the target, per node,
+    # counting only edges the expanded BFS has seen: a node's
+    # count is the sum over its distinct shortest-depth callee
+    # neighbours (duplicate call sites to the same callee add
+    # nothing). Callee counts are final before they are summed:
+    # a callee's own alternatives surface one level earlier.
+    shortest_chains: Dict[str, int] = {target: 1}
+    shortest_parents: Dict[str, set] = {target: set()}
+    frontier: List[str] = [target]
+    skipped_generic: List[str] = []
+    unknown_caller_sites = 0
+    expanded_nodes = 0
+    truncated = False
+    depth_reached = 0
+    found: Optional[str] = source if source == target else None
+    endpoint_match = "exact" if found else None
+    for level in range(1, depth + 1):
+        if found or not frontier:
+            break
+        expandable = []
+        for name in frontier:
+            base = _callee_base(name)
+            if name != target and (len(base) < 4
+                                   or base.lower()
+                                   in GRAPH_MISS_GENERIC_NAMES):
+                if name not in skipped_generic:
+                    skipped_generic.append(name)
+            else:
+                expandable.append(name)
+        if not expandable:
+            break
+        if expanded_nodes + len(expandable) > cap:
+            truncated = True
+            expandable = expandable[:max(0, cap - expanded_nodes)]
+            if not expandable:
+                break
+        expanded_nodes += len(expandable)
+        callers_out = run_batch_query(
+            "callers", root, expandable, binary, discovered_via,
+            timeout_s, cache_dir, None, graph_miss=False)
+        defs_out = run_batch_query(
+            "defs", root, expandable, binary, discovered_via,
+            timeout_s, cache_dir, None, graph_miss=False)
+        grouped_calls = callers_out.get("grouped") or {}
+        grouped_defs = defs_out.get("grouped") or {}
+        next_frontier: List[str] = []
+        for callee_target in expandable:
+            defs_count = len({
+                (str(h.get("path")), h.get("start"))
+                for h in grouped_defs.get(callee_target) or []
+                if isinstance(h, dict)
+            })
+            for row in grouped_calls.get(callee_target) or []:
+                if not isinstance(row, dict):
+                    continue
+                caller = row.get("caller")
+                caller_name = caller if isinstance(caller, str) else ""
+                if not caller_name or caller_name == "-":
+                    unknown_caller_sites += 1
+                    continue
+                resolution = _edge_resolution(
+                    row.get("callee"), callee_target, defs_count)
+                parent_certainty = visited[callee_target][1]
+                certainty = (
+                    "potential"
+                    if resolution != "single_definition"
+                    or parent_certainty == "potential"
+                    else "certain"
+                )
+                edge = {
+                    "from": caller_name,
+                    "to": callee_target,
+                    "callee": row.get("callee"),
+                    "kind": "calls",
+                    "resolution": resolution,
+                    "target_defs": defs_count,
+                    "path": row.get("path"),
+                    "line": row.get("line"),
+                    "text": str(row.get("text") or "").strip()[:200],
+                }
+                prior = visited.get(caller_name)
+                if prior is not None:
+                    if (prior[0] == level
+                            and callee_target
+                            not in shortest_parents[caller_name]):
+                        shortest_parents[caller_name].add(callee_target)
+                        shortest_chains[caller_name] += \
+                            shortest_chains[callee_target]
+                    # Same-depth rediscovery with better certainty:
+                    # prefer the certain parent among shortest paths.
+                    if (prior[0] == level
+                            and prior[1] == "potential"
+                            and certainty == "certain"):
+                        visited[caller_name] = (level, certainty, edge)
+                    continue
+                visited[caller_name] = (level, certainty, edge)
+                shortest_parents[caller_name] = {callee_target}
+                shortest_chains[caller_name] = \
+                    shortest_chains[callee_target]
+                next_frontier.append(caller_name)
+        depth_reached = level
+        # Endpoint check after the whole level so a certain
+        # same-depth parent for the source wins over a potential one.
+        for name in next_frontier:
+            if name == source:
+                found, endpoint_match = name, "exact"
+                break
+        if not found:
+            for name in next_frontier:
+                if _callee_base(name) == _callee_base(source):
+                    found, endpoint_match = name, "trailing_name"
+                    break
+        frontier = next_frontier
+        if truncated:
+            break
+    path_nodes: List[str] = []
+    path_edges: List[Dict[str, Any]] = []
+    certainty = None
+    equal_length_alternatives: Optional[int] = None
+    if found:
+        if endpoint_match == "trailing_name" and found != source:
+            # Every same-base node at the found depth is a visible
+            # endpoint candidate; their chains are alternatives.
+            total_chains = sum(
+                shortest_chains[name] for name in frontier
+                if _callee_base(name) == _callee_base(source)
+                and visited[name][0] == visited[found][0])
+        else:
+            total_chains = shortest_chains[found]
+        equal_length_alternatives = max(0, total_chains - 1)
+    if found and truncated:
+        status = "shortest_found_within_expansion_cap"
+    elif found:
+        status = "shortest_found"
+    elif truncated:
+        status = "not_found_within_expansion_cap"
+    else:
+        status = "not_found_within_bounds"
+    if found:
+        node = found
+        certainty = visited[node][1]
+        if endpoint_match == "trailing_name" and found != source:
+            certainty = "potential"
+        while node != target:
+            edge = visited[node][2]
+            path_nodes.append(node)
+            if edge is None:
+                break
+            path_edges.append(edge)
+            node = edge["to"]
+        path_nodes.append(target)
+    counts_by_resolution = {"single_definition": 0, "qualified": 0,
+                            "name_only": 0}
+    for edge in path_edges:
+        counts_by_resolution[edge["resolution"]] += 1
+    result: Dict[str, Any] = {
+        "source": source,
+        "target": target,
+        "direction": "caller -> callee (source calls ... target); "
+                     "walked backwards from target over --callers",
+        "found": bool(found),
+        "status": status,
+        "equal_length_alternatives": equal_length_alternatives,
+        "equal_length_alternatives_note": (
+            "distinct equal-length symbol chains visible in the "
+            "expanded BFS frontier, excluding the returned chain; "
+            "duplicate call sites on one caller->callee pair are "
+            "not distinct chains; unexpanded generic/truncated "
+            "branches may hide more; longer paths not counted"
+            if found else
+            "not counted: no path found within the stated bounds"),
+        "path": path_nodes,
+        "edges": path_edges,
+        "path_length": len(path_edges),
+        "certainty": certainty,
+        "endpoint_match": endpoint_match,
+        "depth_requested": depth,
+        "depth_reached": depth_reached,
+        "cap": cap,
+        "expanded_nodes": expanded_nodes,
+        "truncated": truncated,
+        "counts_by_resolution": counts_by_resolution,
+        "resolution_definitions": AFFECTED_RESOLUTION_DEFINITIONS,
+        "skipped_generic_expansion": skipped_generic,
+        "unknown_caller_sites": unknown_caller_sites,
+        "edge_kind_coverage": _edge_kind_coverage(),
+        "method": PATH_METHOD,
+        "elapsed_ms": round((time.monotonic() - started) * 1000),
+    }
+    out = envelope("path", root, f"{source} -> {target}", engine, result)
+    out["summary"] = {"total": len(path_edges),
+                      "shown": len(path_edges)}
+    out["authority_note"] = (
+        PATH_AUTHORITY
+        + ("; " + PATH_TRUNCATED_AUTHORITY if truncated else "")
+        + " " + AUTHORITY_NOTE)
+    if not found:
+        out["fallback_hint"] = (
+            f"No call path {source} -> {target} within depth "
+            f"{depth} and expansion cap {cap}"
+            + (" (truncated)" if truncated else "")
+            + "; that bounds the search, it does not prove no "
+            "relation — method references/callbacks leave no call "
+            f"edge; check occurrences with: plw ast callers {target}"
         )
     return out

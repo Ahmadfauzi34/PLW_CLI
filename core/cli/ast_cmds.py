@@ -69,7 +69,8 @@ def cmd_ast(args: List[str]) -> int:
         prog="plw ast",
         description="Symbol questions via the tree-sitter engine: defs (where "
                     "defined), callers (who calls it), affected (transitive "
-                    "callers — what a change reaches), related, search. Callers "
+                    "callers — what a change reaches), path (shortest call "
+                    "chain A -> B), related, search. Callers "
                     "are name-based leads, not proof — read the cited file "
                     "before claiming a call. Missing engine fails closed (exit 3).",
         epilog="Argument order: two positionals are always root-first (root, then "
@@ -100,19 +101,42 @@ def cmd_ast(args: List[str]) -> int:
                "generic caller names are not expanded (declared), "
                "and inherits/implements edges are not produced by "
                "the engine for any language, so they are not claimed. "
-               "Example: plw ast affected . Greet --depth 2.",
+               "Example: plw ast affected . Greet --depth 2. "
+               "Path finds one shortest call chain A -> ... -> B "
+               "(plw ast path <root> A B [--depth N], default depth "
+               "4, max 10; --limit caps expanded nodes, default "
+               "200): direction is caller -> callee, walked "
+               "backwards from B over callers; cost is two batch "
+               "scans per BFS level (--callers plus --defs), so "
+               "the default depth 4 runs up to 8 batch scans and "
+               "each extra --depth level adds 2; every edge "
+               "carries the same resolution labels as affected "
+               "and a path through a qualified or name_only edge "
+               "is potential, not a proven chain; "
+               "equal_length_alternatives counts the other "
+               "distinct equal-length chains visible in the "
+               "expanded frontier; if the expansion cap "
+               "truncates the frontier the claim drops to "
+               "shortest found within expansion cap; no path "
+               "within the bounds is stated with the bounds, not "
+               "proof of no relation; generic intermediate names "
+               "are not expanded (declared), inherits/implements "
+               "are not claimed. Example: plw ast path . Main "
+               "Greet.",
     )
     parser.add_argument(
         "operation",
         choices=(
             "defs", "def", "definitions", "symbols",
-            "callers", "refs", "references", "affected",
+            "callers", "refs", "references", "affected", "path",
             "related", "search", "doctor", "index",
             "status", "warm", "clean",
         ),
     )
     parser.add_argument("root", nargs="?", default=None)
     parser.add_argument("query", nargs="?", default=None)
+    parser.add_argument("query2", nargs="?", default=None,
+                        help="path only: target symbol B")
     parser.add_argument("--root", default=None, dest="root_flag")
     parser.add_argument("--file", "--target", default=None, dest="file_flag")
     parser.add_argument("--binary", default=None)
@@ -121,8 +145,9 @@ def cmd_ast(args: List[str]) -> int:
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument(
         "--depth", type=int, default=None,
-        help="affected only: transitive caller depth (default 2, max 10; "
-             "pass explicitly to walk deeper)",
+        help="affected/path only: walk depth (affected default 2, "
+             "path default 4, max 10; pass explicitly to walk "
+             "deeper; path costs two batch scans per level)",
     )
     parser.add_argument(
         "--no-graph-miss", action="store_true", dest="no_graph_miss",
@@ -145,9 +170,27 @@ def cmd_ast(args: List[str]) -> int:
         if opts.root is None or os.path.isdir(opts.root):
             opts.query = Path(opts.file_flag).stem
             query_derived_from_file = True
-    root, query, resolve_error = _resolve_ast_positionals(
-        opts.operation, opts.root, opts.query, opts.root_flag,
-    )
+    path_target = None
+    if opts.operation == "path":
+        if opts.root_flag is not None:
+            root = Path(opts.root_flag).expanduser().resolve()
+            query, path_target = opts.root, opts.query
+        elif opts.query2 is not None:
+            root = Path(opts.root).expanduser().resolve()
+            query, path_target = opts.query, opts.query2
+        else:
+            parser.error(
+                "plw ast path requires <root> <A> <B> — or "
+                "--root DIR <A> <B>; direction is A calls ... B")
+        resolve_error = None
+        if not query or not path_target:
+            parser.error(
+                "plw ast path requires <root> <A> <B> — or "
+                "--root DIR <A> <B>; direction is A calls ... B")
+    else:
+        root, query, resolve_error = _resolve_ast_positionals(
+            opts.operation, opts.root, opts.query, opts.root_flag,
+        )
     if resolve_error:
         parser.error(resolve_error)
     try:
@@ -158,6 +201,7 @@ def cmd_ast(args: List[str]) -> int:
             error_envelope,
             run_batch_query,
             run_affected,
+            run_path,
             run_index_command,
             run_query,
             EngineError,
@@ -197,10 +241,19 @@ def cmd_ast(args: List[str]) -> int:
                            else AFFECTED_DEFAULT_DEPTH),
                     limit=opts.limit, cache_dir=opts.cache_dir,
                 )
+            elif opts.operation == "path":
+                from core.codesearch_engine import PATH_DEFAULT_DEPTH
+                result = run_path(
+                    root, query, path_target, binary, discovered_via,
+                    timeout_s,
+                    depth=(opts.depth if opts.depth is not None
+                           else PATH_DEFAULT_DEPTH),
+                    limit=opts.limit, cache_dir=opts.cache_dir,
+                )
             # G8: a comma-separated query answers all names in one scan.
             names = [n.strip() for n in query.split(",") if n.strip()] \
                 if opts.operation in ("defs", "callers", "related") else []
-            if opts.operation == "affected":
+            if opts.operation in ("affected", "path"):
                 pass  # result already computed above
             elif len(names) > 1:
                 result = run_batch_query(
@@ -350,6 +403,40 @@ def cmd_ast(args: List[str]) -> int:
                           f"{node.get('symbol')} -> {node.get('via')}\t"
                           f"[{node.get('resolution')}]"
                           + (" [potential]" if node.get("certainty") == "potential" else ""))
+            if result.get("mode") == "path":
+                eng = result.get("engine_result") or {}
+                res = eng.get("counts_by_resolution") or {}
+                print("# Direction: " + str(eng.get("direction")))
+                print("# Depth: " + str(eng.get("depth_reached")) +
+                      "/" + str(eng.get("depth_requested")) +
+                      " expanded=" + str(eng.get("expanded_nodes")) +
+                      " cap=" + str(eng.get("cap")) +
+                      " truncated=" + str(eng.get("truncated")) +
+                      " elapsed_ms=" + str(eng.get("elapsed_ms")))
+                print("# Status: " + str(
+                    eng.get("status") or "").replace("_", " "))
+                if eng.get("found"):
+                    print("# Path (" + str(eng.get("certainty")) +
+                          ", length " + str(eng.get("path_length")) +
+                          ", equal-length alternatives visible: " +
+                          str(eng.get("equal_length_alternatives")) +
+                          "): " + " -> ".join(eng.get("path") or []))
+                else:
+                    print("# Path: none within the stated bounds "
+                          "(not proof of no relation)")
+                print("# Edge resolution: single_definition=" +
+                      str(res.get("single_definition")) +
+                      " qualified=" + str(res.get("qualified")) +
+                      " name_only=" + str(res.get("name_only")))
+                if eng.get("skipped_generic_expansion"):
+                    print("# Generic names not expanded: " +
+                          ", ".join(eng["skipped_generic_expansion"]))
+                print("# Edge kinds: calls only; inherits/implements "
+                      "not produced by the engine, not claimed")
+                for edge in eng.get("edges") or []:
+                    print(f"{edge.get('path')}:{edge.get('line')}\t"
+                          f"{edge.get('from')} -> {edge.get('to')}\t"
+                          f"[{edge.get('resolution')}]")
             grouped = result.get("grouped")
             if isinstance(grouped, dict):
                 print("# Batch: " + str(result.get("batch_mode")) +
