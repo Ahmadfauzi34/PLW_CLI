@@ -108,9 +108,12 @@ class ConfigCoverageTests(unittest.TestCase):
             }
             for rel, referenced_by in expected.items():
                 with self.subTest(file=rel):
-                    self.assertEqual(by_file[rel]["class"], "platform_convention")
-                    self.assertEqual(by_file[rel]["subclass"], "build")
-                    self.assertEqual(by_file[rel]["referenced_by"], referenced_by)
+                    self.assertEqual(
+                        by_file[rel]["class"], "platform_convention")
+                    self.assertEqual(
+                        by_file[rel]["subclass"], "build")
+                    self.assertEqual(
+                        by_file[rel]["referenced_by"], referenced_by)
             # .properties is discoverable, but not every such file is a
             # Gradle convention.
             self.assertEqual(by_file["gradle/module.properties"]["class"],
