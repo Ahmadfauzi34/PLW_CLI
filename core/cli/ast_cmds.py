@@ -97,8 +97,14 @@ def cmd_ast(args: List[str]) -> int:
                "(receiver type unproven) or name_only edge is "
                "potential, not certain impact, and potential "
                "propagates; certain is only a node reached "
-               "solely through single_definition edges, "
-               "generic caller names are not expanded (declared), "
+               "solely through single_definition edges; counts "
+               "reconcile (one edge per node, total = certain + "
+               "potential) and edges observed to an "
+               "already-visited name or from an unknown caller "
+               "are listed separately as observed_edges_no_node, "
+               "outside the totals; generic and framework "
+               "lifecycle caller names (onCreate and kin) are "
+               "not expanded (declared), "
                "and inherits/implements edges are not produced by "
                "the engine for any language, so they are not claimed. "
                "Example: plw ast affected . Greet --depth 2. "
@@ -394,9 +400,21 @@ def cmd_ast(args: List[str]) -> int:
                 print("# Edge resolution: single_definition=" +
                       str(res.get("single_definition")) +
                       " qualified=" + str(res.get("qualified")) +
-                      " name_only=" + str(res.get("name_only")))
+                      " name_only=" + str(res.get("name_only")) +
+                      " (one edge per node; totals reconcile)")
+                if eng.get("observed_edge_count"):
+                    obs = eng.get("observed_counts_by_resolution") or {}
+                    print("# Observed edges without a new node: " +
+                          str(eng["observed_edge_count"]) +
+                          " (single_definition=" +
+                          str(obs.get("single_definition")) +
+                          " qualified=" + str(obs.get("qualified")) +
+                          " name_only=" + str(obs.get("name_only")) +
+                          "; already-visited name or unknown caller, "
+                          "not counted in totals)")
                 if eng.get("skipped_generic_expansion"):
-                    print("# Generic caller names not expanded: " +
+                    print("# Generic/lifecycle caller names not "
+                          "expanded: " +
                           ", ".join(eng["skipped_generic_expansion"]))
                 if eng.get("unknown_caller_sites"):
                     print("# Unknown-caller sites (terminal): " +

@@ -637,6 +637,31 @@ GRAPH_MISS_GENERIC_NAMES = frozenset({
     "set", "setup", "start", "stop", "test", "update", "value",
     "write",
 })
+# Framework lifecycle names (lowercased trailing name): expanding
+# them in affected/path walks name collisions across unrelated
+# classes (every Activity has an onCreate), not impact. They are
+# still discovered as nodes/endpoints; only expansion is skipped,
+# declared in skipped_generic_expansion like generic names.
+LIFECYCLE_GENERIC_NAMES = frozenset({
+    # Android / JVM
+    "oncreate", "ondestroy", "onstart", "onstop", "onresume",
+    "onpause", "onrestart", "onactivityresult", "oncreateview",
+    "onviewcreated", "ondestroyview", "onattach", "ondetach",
+    "onsaveinstancestate", "onnewintent", "onconfigurationchanged",
+    # iOS / Swift / ObjC
+    "viewdidload", "viewwillappear", "viewdidappear",
+    "viewwilldisappear", "viewdiddisappear", "deinit",
+    "applicationdidfinishlaunching",
+    # React / Angular / Vue
+    "componentdidmount", "componentwillunmount",
+    "componentdidupdate", "ngoninit", "ngondestroy",
+    "ngonchanges", "ngafterviewinit", "mounted", "unmounted",
+    "beforemount", "beforeunmount",
+    # Python / test frameworks
+    "__init__", "setup", "teardown", "setup_method",
+    "teardown_method", "setup_class", "teardown_class",
+    "constructor",
+})
 GRAPH_MISS_METHOD = (
     "engine search --all (full snippets) word-boundary occurrences of "
     "the trailing name, minus lines already covered by call rows and "
@@ -1013,6 +1038,16 @@ def _callee_base(expr: Any) -> str:
     return ""
 
 
+def _is_generic_expansion_name(name: str) -> bool:
+    """Short, generic, or framework-lifecycle trailing name: its
+    caller list is name collisions, not impact, so affected/path
+    do not expand it (declared in skipped_generic_expansion)."""
+    base = _callee_base(name)
+    return (len(base) < 4
+            or base.lower() in GRAPH_MISS_GENERIC_NAMES
+            or base.lower() in LIFECYCLE_GENERIC_NAMES)
+
+
 def run_batch_query(
     mode: str,
     root: Path,
@@ -1223,10 +1258,20 @@ def run_batch_query(
 # impact path). A node reached through any qualified or name_only
 # edge is `potential`, not certain impact, and potential
 # propagates to everything reached through it. Caller names that
-# are generic/short are not
-# expanded (their caller lists are name collisions, not impact);
-# the skipped names are declared. Unknown enclosing caller ("-")
-# sites are terminal nodes, counted, never expanded.
+# are generic/short or framework lifecycle names (onCreate and
+# kin) are not expanded (their caller lists are name collisions,
+# not impact); the skipped names are declared. Unknown enclosing
+# caller ("-") sites are terminal, counted, never expanded.
+#
+# Visit semantics reconcile: `edges` carries exactly one edge per
+# discovered node (the edge that discovered it, replaced if a
+# same-level certain parent upgrades a potential discovery), so
+# counts_by_resolution sums to the node count and total =
+# certain + potential. Edges observed during expansion that add
+# no node — to an already-visited name (cycle/collision) or from
+# an unknown caller — go to `observed_edges_no_node` with their
+# own counts, outside the totals: the collision boundary stays
+# visible without reading as impact that is not in the answer.
 #
 # Edge kinds: the engine produces call edges only. It does not
 # produce inherits/implements edges for any of its tree-sitter
@@ -1251,7 +1296,11 @@ AFFECTED_AUTHORITY = (
     "qualified edge (receiver type unproven) or a name_only edge "
     "and may be a different symbol sharing the name; certain is "
     "only a node reached solely through single_definition edges; "
-    "read the cited call site before claiming impact"
+    "edges in observed_edges_no_node were seen during expansion "
+    "but added no node (already-visited name or unknown caller) "
+    "and are not counted in the totals; generic and framework "
+    "lifecycle caller names are not expanded (declared); read "
+    "the cited call site before claiming impact"
 )
 AFFECTED_RESOLUTION_DEFINITIONS = {
     "single_definition": (
@@ -1306,6 +1355,9 @@ def run_affected(
     engine = engine_status(binary, discovered_via, cache_dir)
     nodes: List[Dict[str, Any]] = []
     edges: List[Dict[str, Any]] = []
+    observed_edges: List[Dict[str, Any]] = []
+    # symbol -> index into nodes/edges (one node edge per node)
+    node_index: Dict[str, int] = {}
     # symbol -> (depth, certainty) of its shallowest discovery
     visited: Dict[str, Tuple[int, str]] = {query: (0, "certain")}
     frontier: List[str] = [query]
@@ -1322,9 +1374,7 @@ def run_affected(
             break
         expandable = []
         for name in frontier:
-            base = _callee_base(name)
-            if level > 1 and (len(base) < 4
-                              or base.lower() in GRAPH_MISS_GENERIC_NAMES):
+            if level > 1 and _is_generic_expansion_name(name):
                 if name not in skipped_generic:
                     skipped_generic.append(name)
             else:
@@ -1375,13 +1425,47 @@ def run_affected(
                 }
                 if not caller_name or caller_name == "-":
                     unknown_caller_sites += 1
-                    edges.append(edge)
+                    observed_edges.append(
+                        {**edge, "observed_reason": "unknown_caller"})
                     continue
                 if caller_name in visited:
-                    # Already discovered shallower (or the query
-                    # itself, a cycle): keep the edge as evidence,
-                    # do not re-expand.
-                    edges.append(edge)
+                    prior_depth, prior_certainty = visited[caller_name]
+                    if (prior_depth == level
+                            and prior_certainty == "potential"
+                            and certainty == "certain"
+                            and caller_name in node_index):
+                        # Same-level rediscovery through a certain
+                        # parent upgrades the node (mirrors
+                        # run_path): certainty must not depend on
+                        # caller processing order, and potential
+                        # must not propagate from an unlucky order.
+                        # The node edge is replaced, not duplicated,
+                        # so counts stay reconciled; the displaced
+                        # potential edge is observed, not lost.
+                        idx = node_index[caller_name]
+                        observed_edges.append(
+                            {**edges[idx],
+                             "observed_reason": "already_visited"})
+                        edges[idx] = edge
+                        visited[caller_name] = (level, certainty)
+                        paths[caller_name] = (
+                            paths.get(target, [target]) + [caller_name])
+                        nodes[idx].update({
+                            "certainty": certainty,
+                            "via": target,
+                            "resolution": resolution,
+                            "path": row.get("path"),
+                            "line": row.get("line"),
+                            "impact_path": paths[caller_name],
+                        })
+                    else:
+                        # Already discovered (shallower, same level
+                        # without upgrade, or the query itself, a
+                        # cycle): the edge is collision evidence,
+                        # kept separate from node edges and totals.
+                        observed_edges.append(
+                            {**edge,
+                             "observed_reason": "already_visited"})
                     continue
                 total_discovered += 1
                 if len(nodes) >= cap:
@@ -1389,6 +1473,7 @@ def run_affected(
                     continue
                 visited[caller_name] = (level, certainty)
                 paths[caller_name] = paths.get(target, [target]) + [caller_name]
+                node_index[caller_name] = len(nodes)
                 nodes.append({
                     "symbol": caller_name,
                     "depth": level,
@@ -1418,6 +1503,10 @@ def run_affected(
                             "name_only": 0}
     for edge in edges:
         counts_by_resolution[edge["resolution"]] += 1
+    observed_counts = {"single_definition": 0, "qualified": 0,
+                       "name_only": 0}
+    for edge in observed_edges:
+        observed_counts[edge["resolution"]] += 1
     result: Dict[str, Any] = {
         "query": query,
         "depth_requested": depth,
@@ -1427,6 +1516,9 @@ def run_affected(
         "total_discovered": total_discovered,
         "nodes": nodes,
         "edges": edges,
+        "observed_edges_no_node": observed_edges,
+        "observed_edge_count": len(observed_edges),
+        "observed_counts_by_resolution": observed_counts,
         "levels": levels,
         "counts_by_certainty": counts_by_certainty,
         "counts_by_resolution": counts_by_resolution,
@@ -1570,10 +1662,7 @@ def run_path(
             break
         expandable = []
         for name in frontier:
-            base = _callee_base(name)
-            if name != target and (len(base) < 4
-                                   or base.lower()
-                                   in GRAPH_MISS_GENERIC_NAMES):
+            if name != target and _is_generic_expansion_name(name):
                 if name not in skipped_generic:
                     skipped_generic.append(name)
             else:
@@ -1657,10 +1746,19 @@ def run_path(
                 found, endpoint_match = name, "exact"
                 break
         if not found:
-            for name in next_frontier:
-                if _callee_base(name) == _callee_base(source):
-                    found, endpoint_match = name, "trailing_name"
-                    break
+            # Trailing-name endpoint: among same-base candidates at
+            # this depth prefer a certain chain over a potential
+            # one (certainty is still forced potential for the
+            # trailing match itself) so the displayed edges are
+            # the best visible, not the first processed.
+            candidates = [
+                name for name in next_frontier
+                if _callee_base(name) == _callee_base(source)]
+            if candidates:
+                candidates.sort(
+                    key=lambda n: visited[n][1] != "certain")
+                found = candidates[0]
+                endpoint_match = "trailing_name"
         frontier = next_frontier
         if truncated:
             break

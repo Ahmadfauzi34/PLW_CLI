@@ -9,6 +9,12 @@ Stub engine graph:
   Alpha  <- Beta    (Alpha has 2 defs: name_only, Beta potential)
   Beta   <- Gamma   (single_definition edge, potential propagates)
   run    <- ShouldNotAppear (generic expansion is skipped)
+  orderTarget <- ParentPot (qualified, potential)
+  orderTarget <- ParentCert (single_definition, certain)
+  ParentPot/ParentCert <- Shared (same-level upgrade: Shared is
+    certain regardless of parent processing order)
+  lifeTarget <- onCreate <- ShouldNotAppearLife (lifecycle name
+    discovered as node, never expanded)
 """
 
 from __future__ import annotations
@@ -28,7 +34,7 @@ import core.codesearch_engine as ce
 STUB_SOURCE = textwrap.dedent(
     """\
     #!/usr/bin/env python3
-    import json, sys
+    import json, os, sys
     args = sys.argv[1:]
     if "--version" in args:
         print("codesearch schema=go16 commit=abc123def456 built=unknown go=go1.27.3")
@@ -54,8 +60,35 @@ STUB_SOURCE = textwrap.dedent(
             {"path": "d.kt", "line": 40, "caller": "ShouldNotAppear",
              "callee": "run", "text": "run()"},
         ],
+        "orderTarget": [
+            {"path": "e.kt", "line": 50, "caller": "ParentPot",
+             "callee": "nav.orderTarget", "text": "nav.orderTarget()"},
+            {"path": "e.kt", "line": 51, "caller": "ParentCert",
+             "callee": "orderTarget", "text": "orderTarget()"},
+        ],
+        "ParentPot": [
+            {"path": "f.kt", "line": 60, "caller": "Shared",
+             "callee": "ParentPot", "text": "ParentPot()"},
+        ],
+        "ParentCert": [
+            {"path": "g.kt", "line": 70, "caller": "Shared",
+             "callee": "ParentCert", "text": "ParentCert()"},
+        ],
+        "lifeTarget": [
+            {"path": "h.kt", "line": 80, "caller": "onCreate",
+             "callee": "lifeTarget", "text": "lifeTarget()"},
+        ],
+        "onCreate": [
+            {"path": "i.kt", "line": 90,
+             "caller": "ShouldNotAppearLife",
+             "callee": "onCreate", "text": "super.onCreate()"},
+        ],
     }
-    DEFS = {"target": 1, "Alpha": 2, "Beta": 1, "run": 1, "Gamma": 1}
+    if os.environ.get("AFFECTED_ORDER") == "reverse":
+        CALLS["orderTarget"] = list(reversed(CALLS["orderTarget"]))
+    DEFS = {"target": 1, "Alpha": 2, "Beta": 1, "run": 1, "Gamma": 1,
+            "orderTarget": 1, "ParentPot": 1, "ParentCert": 1,
+            "Shared": 1, "lifeTarget": 1, "onCreate": 5}
     if "--callers" in args:
         names = args[args.index("--callers") + 1].split(",")
         rows = [dict(r) for n in names for r in CALLS.get(n, [])]
@@ -146,10 +179,27 @@ class AffectedTestCase(unittest.TestCase):
                          {"certain": 1, "potential": 3})
         self.assertEqual(
             eng["counts_by_resolution"],
-            # 3 single_definition edges: run, the unknown-caller
-            # site, and Gamma.
-            {"single_definition": 3, "qualified": 1,
+            # One edge per node: run + Gamma single_definition,
+            # Alpha qualified, Beta name_only. The unknown-caller
+            # edge adds no node and is observed separately.
+            {"single_definition": 2, "qualified": 1,
              "name_only": 1})
+        # Reconciliation: totals and edge counts describe nodes.
+        self.assertEqual(
+            sum(eng["counts_by_certainty"].values()),
+            len(eng["nodes"]))
+        self.assertEqual(
+            sum(eng["counts_by_resolution"].values()),
+            len(eng["nodes"]))
+        self.assertEqual(len(eng["edges"]), len(eng["nodes"]))
+        self.assertEqual(eng["observed_edge_count"], 1)
+        self.assertEqual(
+            eng["observed_counts_by_resolution"],
+            {"single_definition": 1, "qualified": 0,
+             "name_only": 0})
+        self.assertEqual(
+            eng["observed_edges_no_node"][0]["observed_reason"],
+            "unknown_caller")
         # single_definition is defined in the answer itself: one
         # visible definition, not proof of the call target.
         self.assertIn("not proof",
@@ -206,6 +256,50 @@ class AffectedTestCase(unittest.TestCase):
         self.assertEqual(eng["nodes"], [])
         self.assertIn("ast callers", out["fallback_hint"])
 
+    def test_same_level_upgrade_order_independent(self):
+        # Shared is reached through a potential parent and a
+        # certain parent at the same depth: certainty, via, and
+        # counts must be identical in both processing orders.
+        results = []
+        for order in ("forward", "reverse"):
+            with mock.patch.dict(os.environ,
+                                 {"AFFECTED_ORDER": order}):
+                out = self.affected(query="orderTarget", depth=2)
+            eng = out["engine_result"]
+            nodes = {n["symbol"]: n for n in eng["nodes"]}
+            self.assertEqual(nodes["Shared"]["certainty"], "certain")
+            self.assertEqual(nodes["Shared"]["via"], "ParentCert")
+            self.assertEqual(eng["counts_by_certainty"],
+                             {"certain": 2, "potential": 1})
+            self.assertEqual(
+                sum(eng["counts_by_resolution"].values()),
+                len(eng["nodes"]))
+            # The displaced/duplicate Shared edge is observed,
+            # outside the totals, in both orders.
+            self.assertEqual(eng["observed_edge_count"], 1)
+            self.assertEqual(
+                eng["observed_edges_no_node"][0]["from"], "Shared")
+            results.append((
+                eng["counts_by_certainty"],
+                eng["counts_by_resolution"],
+                eng["observed_counts_by_resolution"],
+                nodes["Shared"]["certainty"],
+                nodes["Shared"]["via"],
+            ))
+        self.assertEqual(results[0], results[1])
+
+    def test_lifecycle_name_not_expanded_declared(self):
+        out = self.affected(query="lifeTarget", depth=3)
+        eng = out["engine_result"]
+        self.assertEqual({n["symbol"] for n in eng["nodes"]},
+                         {"onCreate"})
+        self.assertEqual(eng["skipped_generic_expansion"],
+                         ["onCreate"])
+        self.assertEqual(eng["observed_edge_count"], 0)
+        self.assertEqual(
+            sum(eng["counts_by_resolution"].values()),
+            len(eng["nodes"]))
+
     def test_ast_help_teaches_affected(self):
         import io
         from contextlib import redirect_stdout
@@ -226,6 +320,8 @@ class AffectedTestCase(unittest.TestCase):
         self.assertIn("default 2", text)
         self.assertIn("potential", text)
         self.assertIn("inherits/implements", text)
+        self.assertIn("observed_edges_no_node", text)
+        self.assertIn("onCreate", text)
 
 
 if __name__ == "__main__":

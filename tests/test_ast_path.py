@@ -10,6 +10,10 @@ Stub engine graph (caller -> callee):
     alternatives; Left has a duplicate call site, not a 3rd chain)
   Source -> NodeA -> target, NodeB/NodeC -> target    (cap truncation
     after NodeA still finds Source: shortest within cap)
+  other.Solo -> MidPot -(nav.trailTarget)-> trailTarget (potential,
+    processed first)
+  pkg.Solo -> MidCert -> trailTarget (certain chain; trailing-name
+    endpoint Solo must prefer it, certainty still forced potential)
 """
 
 from __future__ import annotations
@@ -84,11 +88,26 @@ STUB_SOURCE = textwrap.dedent(
             {"path": "f.kt", "line": 60, "caller": "Solo",
              "callee": "Middle", "text": "Middle()"},
         ],
+        "trailTarget": [
+            {"path": "m.kt", "line": 130, "caller": "MidPot",
+             "callee": "nav.trailTarget", "text": "nav.trailTarget()"},
+            {"path": "m.kt", "line": 131, "caller": "MidCert",
+             "callee": "trailTarget", "text": "trailTarget()"},
+        ],
+        "MidPot": [
+            {"path": "n.kt", "line": 140, "caller": "other.Solo",
+             "callee": "MidPot", "text": "MidPot()"},
+        ],
+        "MidCert": [
+            {"path": "o.kt", "line": 150, "caller": "pkg.Solo",
+             "callee": "MidCert", "text": "MidCert()"},
+        ],
     }
     DEFS = {"target": 1, "Alpha": 2, "Beta": 1, "run": 1,
             "Gamma": 1, "Delta": 1, "Leaf": 1, "Middle": 1, "Solo": 1,
             "Left": 1, "Right": 1, "Origin": 1, "NodeA": 1,
-            "NodeB": 1, "NodeC": 1, "Source": 1}
+            "NodeB": 1, "NodeC": 1, "Source": 1,
+            "trailTarget": 1, "MidPot": 1, "MidCert": 1}
     if "--callers" in args:
         names = args[args.index("--callers") + 1].split(",")
         rows = [dict(r) for n in names for r in CALLS.get(n, [])]
@@ -245,6 +264,22 @@ class PathTestCase(unittest.TestCase):
                       out["authority_note"])
         # Alternatives counted only inside the cap.
         self.assertEqual(eng["equal_length_alternatives"], 0)
+
+    def test_trailing_name_prefers_certain_chain(self):
+        # other.Solo (potential chain) is processed before
+        # pkg.Solo (certain chain); the displayed chain must be
+        # the certain one, certainty still forced potential by
+        # the trailing-name endpoint match itself.
+        out = self.path("Solo", "trailTarget")
+        eng = out["engine_result"]
+        self.assertTrue(eng["found"])
+        self.assertEqual(eng["endpoint_match"], "trailing_name")
+        self.assertEqual(eng["path"],
+                         ["pkg.Solo", "MidCert", "trailTarget"])
+        self.assertEqual(
+            [e["resolution"] for e in eng["edges"]],
+            ["single_definition", "single_definition"])
+        self.assertEqual(eng["certainty"], "potential")
 
     def test_default_depth_is_four(self):
         self.assertEqual(ce.PATH_DEFAULT_DEPTH, 4)
