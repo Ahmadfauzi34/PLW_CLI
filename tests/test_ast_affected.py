@@ -275,7 +275,7 @@ class AffectedTestCase(unittest.TestCase):
         for order in ("forward", "reverse"):
             with mock.patch.dict(os.environ,
                                  {"AFFECTED_ORDER": order}):
-                out = self.affected(query="tieTarget", depth=2)
+                out = self.affected(query="orderTarget", depth=2)
             eng = out["engine_result"]
             nodes = {n["symbol"]: n for n in eng["nodes"]}
             self.assertEqual(nodes["Shared"]["certainty"], "certain")
@@ -306,7 +306,7 @@ class AffectedTestCase(unittest.TestCase):
         results = []
         for order in ("forward", "reverse"):
             with mock.patch.dict(os.environ, {"AFFECTED_ORDER": order}):
-                out = self.affected(query="orderTarget", depth=2)
+                out = self.affected(query="tieTarget", depth=2)
             eng = out["engine_result"]
             nodes = {n["symbol"]: n for n in eng["nodes"]}
             shared = nodes["Shared"]
@@ -315,7 +315,7 @@ class AffectedTestCase(unittest.TestCase):
             self.assertEqual(shared["path"], "g.kt")
             self.assertEqual(shared["line"], 70)
             self.assertEqual(shared["impact_path"],
-                             ["orderTarget", "ParentCert", "Shared"])
+                             ["tieTarget", "ParentCert", "Shared"])
             self.assertEqual(eng["observed_edge_count"], 1)
             results.append((
                 shared["via"], shared["path"], shared["line"],
