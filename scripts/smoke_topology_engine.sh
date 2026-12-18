@@ -121,7 +121,7 @@ export function unrelatedThing(): string {
 	return "nope";
 }
 EOF
-CODESEARCH_BIN="$ENGINE" ./plw agent orient "$TMP/hop" --task "audit mid.ts" --json > "$TMP/hop-orient.json"
+CODESEARCH_BIN="$ENGINE" ./plw agent orient "$TMP/hop" --task "audit mid.ts" --json --full > "$TMP/hop-orient.json"
 CODESEARCH_BIN="$ENGINE" ./plw work "audit mid.ts" "$TMP/hop" --full-engine --full-engine-edges --json > "$TMP/hop-work-full.json"
 
 # Case 10: Guardrail #3 (un-defined stopword dropped pre-query vs internally-defined Box retained when callers <= 80).
@@ -177,7 +177,7 @@ cat > "$TMP/gen/public/assets/harness.js" <<'EOF'
 export function harnessHelper() { return 99; }
 EOF
 CODESEARCH_BIN="$ENGINE" ./plw topology "$TMP/gen" --json > "$TMP/gen-topo.json"
-CODESEARCH_BIN="$ENGINE" ./plw agent orient "$TMP/gen" --task "inspect gen.js" --target "src/gen.js" --json > "$TMP/gen-orient.json"
+CODESEARCH_BIN="$ENGINE" ./plw agent orient "$TMP/gen" --task "inspect gen.js" --target "src/gen.js" --json --full > "$TMP/gen-orient.json"
 
 python3 - "$TMP/go-engine.json" "$TMP/go-noengine.json" "$TMP/ts-engine.json" "$TMP/ts-noengine.json" "$TMP/dup-engine.json" "$TMP/go-engine-again.json" "$TMP/go-impact.json" "$TMP/dup-v1.json" "$TMP/hop-orient.json" "$TMP/hop-work-full.json" "$TMP/stopword-keep.json" "$TMP/stopword-noisy.json" "$TMP/gen-topo.json" "$TMP/gen-orient.json" <<'PY'
 import json
