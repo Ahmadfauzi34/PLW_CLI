@@ -10,6 +10,7 @@ It is deliberately stdlib-only and does not perform code execution.
 from __future__ import annotations
 
 import ast
+import functools
 import json
 import os
 import re
@@ -105,7 +106,14 @@ def source_path_allowed(
     return False
 
 
+@functools.lru_cache(maxsize=32768)
 def normalize_path(value: str) -> str:
+    """Normalize a path spelling; pure, so bounded-memoized (perf A1).
+
+    One warm topology run called this 220k times for 12.9k distinct
+    arguments (profile 2026-12-18); the bound caps memory in long
+    processes at a few MB of short strings.
+    """
     normalized = os.path.normpath(value).replace("\\", "/")
     if normalized.startswith("./"):
         normalized = normalized[2:]
@@ -1198,7 +1206,22 @@ def parse_kotlin_imports(content: str) -> List[Dict[str, Any]]:
 
 
 def kotlin_module_candidates(raw_import: str, roots: Iterable[str]) -> List[str]:
-    """Return FQN-as-path candidates under each Kotlin source root (K5)."""
+    """Return FQN-as-path candidates under each Kotlin source root (K5).
+
+    Pure in (raw_import, roots) and called ~6.4x per distinct pair in
+    one warm run (profile 2026-12-18), so the computation is memoized
+    on the roots tuple; the cached tuple is copied on return because
+    the List return type lets callers mutate what they receive.
+    """
+    return list(_kotlin_module_candidates_cached(
+        raw_import, tuple(str(root) for root in roots)
+    ))
+
+
+@functools.lru_cache(maxsize=16384)
+def _kotlin_module_candidates_cached(
+    raw_import: str, roots: Tuple[str, ...]
+) -> Tuple[str, ...]:
     candidates: List[str] = []
     seen: Set[str] = set()
 
@@ -1210,14 +1233,14 @@ def kotlin_module_candidates(raw_import: str, roots: Iterable[str]) -> List[str]
 
     rel = raw_import.replace(".", "/")
     for root in roots:
-        root_norm = normalize_path(str(root) or ".")
+        root_norm = normalize_path(root or ".")
         if root_norm in ("", "."):
             continue
         for candidate in candidate_targets(
             normalize_path(os.path.join(root_norm, rel)), "kotlin"
         ):
             add(candidate)
-    return candidates
+    return tuple(candidates)
 
 
 _KOTLIN_EXTERNAL_SDK_ROOTS = frozenset({
@@ -1604,10 +1627,38 @@ _RUST_STRIP_TOKEN_REGEX = re.compile(
 )
 
 
+# Perf A1: the same file content is stripped ~5.8x per warm run
+# (profile 2026-12-18). The cache is byte-bounded, not entry-bounded:
+# keys are whole file contents, so an unbounded cache would retain
+# source + stripped text for the life of a long process. Clearing on
+# overflow (instead of LRU eviction) keeps the bound trivially true;
+# a run's working set is one corpus, far under the cap.
+_RUST_STRIP_CACHE_MAX_BYTES = 32 * 1024 * 1024
+_RUST_STRIP_CACHE_MAX_ITEM_BYTES = 4 * 1024 * 1024
+_rust_strip_cache: Dict[str, str] = {}
+_rust_strip_cache_bytes = 0
+
+
 def _rust_strip_comments_and_strings(content: str) -> str:
     """Replace Rust comments and string literals with spaces (preserving offsets and newlines)."""
+    global _rust_strip_cache_bytes
     if not content:
         return content
+    cached = _rust_strip_cache.get(content)
+    if cached is not None:
+        return cached
+    result = _rust_strip_comments_and_strings_uncached(content)
+    size = len(content)
+    if size <= _RUST_STRIP_CACHE_MAX_ITEM_BYTES:
+        if _rust_strip_cache_bytes + size > _RUST_STRIP_CACHE_MAX_BYTES:
+            _rust_strip_cache.clear()
+            _rust_strip_cache_bytes = 0
+        _rust_strip_cache[content] = result
+        _rust_strip_cache_bytes += size
+    return result
+
+
+def _rust_strip_comments_and_strings_uncached(content: str) -> str:
     out: List[str] = []
     pos = 0
     n = len(content)
