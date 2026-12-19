@@ -1628,11 +1628,13 @@ _RUST_STRIP_TOKEN_REGEX = re.compile(
 
 
 # Perf A1: the same file content is stripped ~5.8x per warm run
-# (profile 2026-12-18). The cache is byte-bounded, not entry-bounded:
+# (profile 2026-12-18). The cache is char-bounded, not entry-bounded:
 # keys are whole file contents, so an unbounded cache would retain
-# source + stripped text for the life of a long process. Clearing on
-# overflow (instead of LRU eviction) keeps the bound trivially true;
-# a run's working set is one corpus, far under the cap.
+# source + stripped text for the life of a long process. Accounting
+# counts content chars; real retention is roughly twice the cap
+# (key + stripped value, more for non-ASCII), still bounded.
+# Clearing on overflow (instead of LRU eviction) keeps the bound
+# trivially true; a run's working set is one corpus, far under it.
 _RUST_STRIP_CACHE_MAX_BYTES = 32 * 1024 * 1024
 _RUST_STRIP_CACHE_MAX_ITEM_BYTES = 4 * 1024 * 1024
 _rust_strip_cache: Dict[str, str] = {}
