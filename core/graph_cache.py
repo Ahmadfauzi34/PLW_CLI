@@ -15,7 +15,10 @@ import functools
 import hashlib
 import inspect
 import json
+import marshal
 import os
+import re
+import sys
 import tempfile
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -63,6 +66,43 @@ CACHE_SCHEMA_VERSION = "shared-graph-cache-v5"
 LEGACY_CACHE_SCHEMA_VERSIONS = ("shared-graph-cache-v1",)
 
 
+def _module_producer_payload(module: Any, read_source: bool = True) -> bytes:
+    """Bytes that change whenever a producer module's behavior can.
+
+    Source bytes when readable; otherwise (frozen PyInstaller binary,
+    where .py files do not exist on disk) marshal of every function
+    defined in the module plus its pattern/constant globals — the
+    same fallback get_analyzer_engine_signature uses. A constant
+    fallback would make the parser version identical across releases
+    and let a later release read stale parse_items, which is the
+    exact failure the grill condition exists to kill.
+    """
+    if read_source:
+        source_path = inspect.getsourcefile(module) if module else None
+        if source_path and os.path.isfile(source_path):
+            with open(source_path, "rb") as handle:
+                return handle.read()
+    digest = hashlib.sha256()
+    digest.update(repr(tuple(sys.version_info[:3])).encode("utf-8"))
+    namespace = vars(module) if module is not None else {}
+    for name in sorted(namespace):
+        value = namespace[name]
+        if inspect.isfunction(value) and value.__module__ == module.__name__:
+            digest.update(name.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(marshal.dumps(value.__code__))
+        elif isinstance(value, re.Pattern):
+            digest.update(name.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(value.pattern.encode("utf-8"))
+            digest.update(str(value.flags).encode("utf-8"))
+        elif isinstance(value, (str, tuple, frozenset)) and not name.startswith("__"):
+            digest.update(name.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(repr(value).encode("utf-8"))
+    return digest.digest()
+
+
 @functools.lru_cache(maxsize=1)
 def _producer_source_digest() -> str:
     """Hash the modules that produce cached parse_items.
@@ -76,17 +116,9 @@ def _producer_source_digest() -> str:
     digest.update(CACHE_SCHEMA_VERSION.encode("utf-8"))
     digest.update(SHARED_GRAPH_SCHEMA_VERSION.encode("utf-8"))
     for module in (_language_semantics, inspect.getmodule(parse_imports_with_nature)):
-        source_path = inspect.getsourcefile(module) if module else None
         digest.update(str(getattr(module, "__name__", "")).encode("utf-8"))
         digest.update(b"\0")
-        if source_path and os.path.isfile(source_path):
-            with open(source_path, "rb") as handle:
-                digest.update(handle.read())
-        else:
-            # Frozen binary without readable source: the embedded
-            # code is fixed per release, and the schema versions
-            # above still separate incompatible caches.
-            digest.update(b"source-unavailable\0")
+        digest.update(_module_producer_payload(module))
     return digest.hexdigest()[:16]
 
 
@@ -220,13 +252,42 @@ def _valid_stat(value: Any) -> bool:
     )
 
 
+_PARSE_ITEM_STR_FIELDS = (
+    "raw_import", "import_nature", "statement", "language",
+    "shell_dynamic_basename",
+)
+_PARSE_ITEM_BOOL_FIELDS = (
+    "is_relative", "wildcard", "cfg_test", "pub_reexport", "rust_mod",
+)
+
+
 def _valid_parse_items(value: Any) -> bool:
+    """Reject malformed cached parse facts so _load_cache recovers.
+
+    Every field downstream code reads with a typed assumption is
+    checked; a corrupt payload must produce a cache rebuild, never
+    a crash mid-resolution.
+    """
     if not isinstance(value, list):
         return False
     for item in value:
         if not isinstance(item, dict):
             return False
         if not isinstance(item.get("raw_import"), str):
+            return False
+        for key in _PARSE_ITEM_STR_FIELDS:
+            if key in item and not isinstance(item[key], str):
+                return False
+        for key in _PARSE_ITEM_BOOL_FIELDS:
+            if key in item and not isinstance(item[key], bool):
+                return False
+        if "alias" in item and item["alias"] is not None and not isinstance(
+            item["alias"], str
+        ):
+            return False
+        if "inline_mod_depth" in item and not isinstance(
+            item["inline_mod_depth"], int
+        ):
             return False
         for key in ("symbols", "semantic_usages"):
             entries = item.get(key, [])
@@ -454,13 +515,13 @@ def build_cached_shared_graph(
         scan_root, ignored, include_tool_source=include_tool_source
     )
     all_discovered_paths = list(raw_discovered.keys())
+    calibration_excluded_paths: List[str] = []
     if cal_config and cal_config.get("exclude_paths"):
-        kept_paths, excluded_paths = _filter_excluded_paths(all_discovered_paths, scan_root, cal_config)
+        kept_paths, calibration_excluded_paths = _filter_excluded_paths(all_discovered_paths, scan_root, cal_config)
         discovered = {p: raw_discovered[p] for p in kept_paths}
-        if excluded_paths:
-            coverage_accounting["excluded"].setdefault(
-                "calibration_exclude_paths", []
-            ).extend(excluded_paths)
+        # Not merged into coverage_accounting here: build_shared_graph
+        # merges _calibration_excluded_paths into coverage and the
+        # calibration block exactly once, matching mode=off.
     else:
         discovered = raw_discovered
     cached_payload, load_error = _load_cache(cache_path, identity)
@@ -540,6 +601,7 @@ def build_cached_shared_graph(
         include_tool_source=include_tool_source,
         _calibration_discovered_paths=all_discovered_paths if cal_config else None,
         _coverage_accounting=coverage_accounting,
+        _calibration_excluded_paths=calibration_excluded_paths,
     )
     signature = graph_content_signature(graph)
     metrics["graph_content_signature"] = signature

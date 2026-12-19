@@ -102,7 +102,10 @@ class GraphCacheParseItemsB0Tests(unittest.TestCase):
             _write(root, ".plw/calibration.json", json.dumps({
                 "schema_version": "plw-project-calibration-v1",
                 "ignore_dirs": [],
-                "exclude_paths": [],
+                "exclude_paths": [{
+                    "pattern": "inner.rs",
+                    "reason": "grill falsifier: calibration changes graph identity",
+                }],
                 "rules": [],
             }))
             after = gc.build_cached_shared_graph(root, cache_dir=cache_dir)
@@ -121,6 +124,35 @@ class GraphCacheParseItemsB0Tests(unittest.TestCase):
             gc.STABLE_PARSER_VERSION, gc.EXPERIMENTAL_PARSER_VERSION)
         # Stable across calls (memoized), so cache identity is stable.
         self.assertEqual(gc._producer_source_digest(), digest)
+
+    def test_digest_sensitive_when_source_unavailable(self):
+        # Frozen-binary path: no readable .py, so the payload must
+        # come from marshalled code and change when producer code
+        # changes — a constant fallback would let a later release
+        # read stale parse_items.
+        import types
+
+        def make_module(body_value):
+            module = types.ModuleType("fake_producer")
+            code = compile(
+                f"def parse(x):\n    return x + {body_value}\n",
+                "fake_producer.py", "exec",
+            )
+            exec(code, module.__dict__)
+            module.__dict__["parse"].__module__ = "fake_producer"
+            return module
+
+        payload_a = gc._module_producer_payload(make_module(1), read_source=False)
+        payload_b = gc._module_producer_payload(make_module(2), read_source=False)
+        payload_a2 = gc._module_producer_payload(make_module(1), read_source=False)
+        self.assertNotEqual(payload_a, payload_b)
+        self.assertEqual(payload_a, payload_a2)
+        # Real producer modules take the fallback path deterministically.
+        import language_semantics
+        self.assertEqual(
+            gc._module_producer_payload(language_semantics, read_source=False),
+            gc._module_producer_payload(language_semantics, read_source=False),
+        )
 
     def test_old_schema_payload_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -158,6 +190,17 @@ class GraphCacheParseItemsB0Tests(unittest.TestCase):
             "symbols": [], "semantic_usages": [],
         }]
         self.assertTrue(gc._validate_record(good))
+        # Typed fields downstream assumes must not slip through with
+        # wrong types from a corrupt payload.
+        for key, bad_value in (
+            ("inline_mod_depth", "deep"),
+            ("wildcard", "yes"),
+            ("import_nature", 7),
+            ("alias", 3),
+        ):
+            bad = copy.deepcopy(good)
+            bad["parse_items"][0][key] = bad_value
+            self.assertFalse(gc._validate_record(bad), key)
 
 
 if __name__ == "__main__":

@@ -1047,7 +1047,8 @@ def _collect_corpus_sources(
             facts["parse_failed"].append(full_path)
         parse_items = record.get("parse_items")
         if isinstance(parse_items, list) and all(
-            isinstance(item, dict) for item in parse_items
+            isinstance(item, dict) and isinstance(item.get("raw_import"), str)
+            for item in parse_items
         ):
             # Perf B0: cached parse facts are a pure function of
             # (content, path); reuse instead of re-parsing. Deep
@@ -3056,6 +3057,7 @@ def build_shared_graph(
     include_tool_source: bool = False,
     _calibration_discovered_paths: Optional[Sequence[str]] = None,
     _coverage_accounting: Optional[Dict[str, Any]] = None,
+    _calibration_excluded_paths: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """
     Bangun SharedGraph dari satu discovery pass atau snapshot tervalidasi.
@@ -3102,6 +3104,17 @@ def build_shared_graph(
         for ex_fp in excluded_by_calibration:
             file_map.pop(ex_fp, None)
             file_imports.pop(ex_fp, None)
+    if _calibration_excluded_paths:
+        # Cache caller pre-filtered these before the snapshot, so
+        # they never reach the filter above; without merging them
+        # here, calibration.excluded_count read 0 on the cached path
+        # while mode=off reported the real count (grill falsifier:
+        # hit graph identical to off, calibration change included).
+        seen_excluded = set(excluded_by_calibration)
+        for ex_fp in _calibration_excluded_paths:
+            if ex_fp not in seen_excluded:
+                excluded_by_calibration.append(ex_fp)
+                seen_excluded.add(ex_fp)
     all_files_set = set(all_files)
 
     kotlin_index = _build_kotlin_index(
