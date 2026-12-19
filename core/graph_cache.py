@@ -11,12 +11,15 @@ the platform supports chmod.
 """
 
 import datetime
+import functools
 import hashlib
+import inspect
 import json
 import os
 import tempfile
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
+import language_semantics as _language_semantics
 from language_semantics import normalize_path as _normalize_path
 from core.project_calibration import (
     filter_excluded_paths as _filter_excluded_paths,
@@ -54,10 +57,46 @@ except ImportError:
 
 # v3: shell source class joins discovery (B1) — caches written
 # without .sh/.bash vertices must not be read as complete.
-CACHE_SCHEMA_VERSION = "shared-graph-cache-v4"
+# v5: records carry full parse_items (perf B0), not only raw import
+# strings, so a cache hit no longer re-parses every file.
+CACHE_SCHEMA_VERSION = "shared-graph-cache-v5"
 LEGACY_CACHE_SCHEMA_VERSIONS = ("shared-graph-cache-v1",)
-STABLE_PARSER_VERSION = f"imports-v3-shell+shared-graph-{SHARED_GRAPH_SCHEMA_VERSION}"
-EXPERIMENTAL_PARSER_VERSION = f"imports-v3-shell-selfhost+shared-graph-{SHARED_GRAPH_SCHEMA_VERSION}"
+
+
+@functools.lru_cache(maxsize=1)
+def _producer_source_digest() -> str:
+    """Hash the modules that produce cached parse_items.
+
+    The parser version must change whenever the producing code does;
+    a hand-maintained version string is exactly how cached analyzer
+    inventory went stale before analyzer schema v9 (grill condition,
+    2026-12-20). Same pattern as get_analyzer_engine_signature.
+    """
+    digest = hashlib.sha256()
+    digest.update(CACHE_SCHEMA_VERSION.encode("utf-8"))
+    digest.update(SHARED_GRAPH_SCHEMA_VERSION.encode("utf-8"))
+    for module in (_language_semantics, inspect.getmodule(parse_imports_with_nature)):
+        source_path = inspect.getsourcefile(module) if module else None
+        digest.update(str(getattr(module, "__name__", "")).encode("utf-8"))
+        digest.update(b"\0")
+        if source_path and os.path.isfile(source_path):
+            with open(source_path, "rb") as handle:
+                digest.update(handle.read())
+        else:
+            # Frozen binary without readable source: the embedded
+            # code is fixed per release, and the schema versions
+            # above still separate incompatible caches.
+            digest.update(b"source-unavailable\0")
+    return digest.hexdigest()[:16]
+
+
+def _parser_version(include_tool_source: bool) -> str:
+    scope = "selfhost" if include_tool_source else "stable"
+    return f"imports-v4-parse-items-{scope}-{_producer_source_digest()}"
+
+
+STABLE_PARSER_VERSION = _parser_version(False)
+EXPERIMENTAL_PARSER_VERSION = _parser_version(True)
 PARSER_VERSION = STABLE_PARSER_VERSION
 CACHE_MODES = ("auto", "refresh", "off")
 
@@ -181,6 +220,23 @@ def _valid_stat(value: Any) -> bool:
     )
 
 
+def _valid_parse_items(value: Any) -> bool:
+    if not isinstance(value, list):
+        return False
+    for item in value:
+        if not isinstance(item, dict):
+            return False
+        if not isinstance(item.get("raw_import"), str):
+            return False
+        for key in ("symbols", "semantic_usages"):
+            entries = item.get(key, [])
+            if not isinstance(entries, list) or not all(
+                isinstance(entry, str) for entry in entries
+            ):
+                return False
+    return True
+
+
 def _validate_record(record: Any) -> bool:
     if not isinstance(record, dict):
         return False
@@ -189,6 +245,8 @@ def _validate_record(record: Any) -> bool:
     if not isinstance(content, str) or not isinstance(imports, list):
         return False
     if not all(isinstance(value, str) for value in imports):
+        return False
+    if not _valid_parse_items(record.get("parse_items")):
         return False
     if not _valid_stat(record.get("stat")):
         return False
@@ -261,15 +319,17 @@ def _read_record(
 
     if content is None or final_stat is None:
         return None
+    parse_items = parse_imports_with_nature(content, path)
     imports = [
         str(item.get("raw_import", ""))
-        for item in parse_imports_with_nature(content, path)
+        for item in parse_items
         if item.get("raw_import")
     ]
     return {
         "stat": final_stat,
         "content": content,
         "imports": imports,
+        "parse_items": parse_items,
         "content_sha256": _content_hash(content),
     }
 
@@ -460,7 +520,11 @@ def build_cached_shared_graph(
         )
 
     snapshot = {
-        path: {"content": record["content"], "imports": record["imports"]}
+        path: {
+            "content": record["content"],
+            "imports": record["imports"],
+            "parse_items": record["parse_items"],
+        }
         for path, record in records.items()
     }
     if metrics["read_failures"]:

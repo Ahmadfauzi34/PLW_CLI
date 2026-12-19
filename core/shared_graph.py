@@ -15,6 +15,7 @@ discovery manifest dan memasok snapshot file yang tervalidasi; analyzer tetap
 tidak boleh scan filesystem sendiri.
 """
 
+import copy
 import os
 import re
 import json
@@ -1044,7 +1045,17 @@ def _collect_corpus_sources(
         file_map[full_path] = content
         if full_path.endswith(".py") and _python_parse_failed(content):
             facts["parse_failed"].append(full_path)
-        if content:
+        parse_items = record.get("parse_items")
+        if isinstance(parse_items, list) and all(
+            isinstance(item, dict) for item in parse_items
+        ):
+            # Perf B0: cached parse facts are a pure function of
+            # (content, path); reuse instead of re-parsing. Deep
+            # copy because downstream resolution may annotate items,
+            # and the snapshot record must stay pristine for the
+            # next build in this process.
+            file_imports[full_path] = copy.deepcopy(parse_items)
+        elif content:
             file_imports[full_path] = parse_imports_with_nature(content, full_path)
         else:
             file_imports[full_path] = [
