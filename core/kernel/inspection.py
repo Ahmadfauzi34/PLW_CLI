@@ -443,6 +443,9 @@ def kernel_analyze(
         # 2026-12-21): a fail rule that can never match — typo
         # analyzer, dead file_pattern — must not exit 0. Union of
         # match-level and file-level staleness, deduped by rule id.
+        # File-level staleness is judged from paths alone, so a dead
+        # pattern gates even when its analyzer is known but did not
+        # run; the not-run exemption covers match-level judgment only.
         _stale_fail_ids = {
             rule.get("rule_id")
             for rule in policy_stale_rules

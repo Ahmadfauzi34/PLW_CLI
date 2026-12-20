@@ -309,6 +309,20 @@ class CheckGateAndDeltaTests(unittest.TestCase):
         code, _ = self._check()
         self.assertEqual(code, 0)
 
+    def test_dead_file_pattern_fail_rule_gates(self):
+        # File-level staleness: pattern matches zero source files.
+        # Judged from paths alone, so even a known analyzer that did
+        # not run gates when its fail rule's pattern is dead.
+        dead = dict(
+            CYCLE_RULE, id="dead-pattern", file_pattern="nope/**/*.py",
+        )
+        self._write_policy([dead])
+        code, out = self._check("--fail-on-policy")
+        self.assertEqual(code, 2)
+        self.assertEqual(
+            out["unified_summary"]["calibration_policy_stale_fail_count"], 1
+        )
+
     def test_stale_warn_rule_does_not_gate(self):
         typo_warn = dict(
             CYCLE_RULE, id="typo-warn", analyzer="topo.cirular",
