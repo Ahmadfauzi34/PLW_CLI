@@ -265,8 +265,9 @@ def _format_check_output(result: Dict[str, Any], as_json: bool = False) -> None:
     print(obs_line)
     coverage = summary.get("coverage") or {}
     if coverage.get("accounting_available"):
+        _eq = "=" if coverage.get("invariant_holds") is not False else "!="
         print(
-            "# Coverage: discovered {d} = analyzed {a} + excluded {e} + failed {f}"
+            "# Coverage: discovered {d} " + _eq + " analyzed {a} + excluded {e} + failed {f}"
             " | analyzers not run: {n} | suppressions applied: {s}".format(
                 d=coverage.get("files_discovered", "?"),
                 a=coverage.get("files_analyzed", "?"),
@@ -276,11 +277,14 @@ def _format_check_output(result: Dict[str, Any], as_json: bool = False) -> None:
                 s=(coverage.get("suppressions_applied") or {}).get("total", 0),
             )
         )
+    for _warning in coverage.get("warnings") or []:
+        print("# WARNING: " + str(_warning))
     _config_cov = coverage.get("config") or {}
     if _config_cov.get("discovered"):
         _bucket_truncated = _config_cov.get("bucket_truncated_count") or 0
+        _ceq = "=" if _config_cov.get("invariant_holds") is not False else "!="
         print(
-            "# Config: discovered {d} = platform {p} + literal {l} + "
+            "# Config: discovered {d} " + _ceq + " platform {p} + literal {l} + "
             "unreferenced {u} + excluded lockfile {x}{t} "
             "(outside code invariant; detail: coverage.config)".format(
                 d=_config_cov.get("discovered", "?"),

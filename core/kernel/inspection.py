@@ -193,6 +193,7 @@ def _coverage_summary(
             "excluded_by_reason": {},
             "failed_by_reason": {},
             "unsupported_extension": {"count": None, "examples": []},
+            "invariant_holds": None,
         }
 
     results = analyzer_output.get("results", {}) or {}
@@ -223,6 +224,51 @@ def _coverage_summary(
             not_run.append({"analyzer": name, "reason": "unknown_analyzer"})
     not_run.sort(key=lambda item: item["analyzer"])
     coverage["analyzers_not_run"] = not_run
+    # Formal check 2026-12-21: the coverage invariant stands on an
+    # upstream accounting assumption, so verify it from the printed
+    # counts (also for foreign graphs whose coverage predates the
+    # field) and warn visibly instead of letting it break silently.
+    # Always recompute: a stale field on a foreign block must not
+    # outrank the printed counts. None stays None only when there
+    # is no accounting to verify (fallback above).
+    if coverage.get("accounting_available") is not False:
+        coverage["invariant_holds"] = (
+            coverage.get("files_discovered")
+            == (coverage.get("files_analyzed") or 0)
+            + (coverage.get("files_excluded") or 0)
+            + (coverage.get("files_failed") or 0)
+        )
+    warnings = []
+    if coverage.get("invariant_holds") is False:
+        warnings.append(
+            "coverage invariant broken: files_discovered "
+            f"{coverage.get('files_discovered')} != analyzed "
+            f"{coverage.get('files_analyzed')} + excluded "
+            f"{coverage.get('files_excluded')} + failed "
+            f"{coverage.get('files_failed')}; candidate accounting "
+            "does not match the partitioned files"
+        )
+    config_cov = coverage.get("config")
+    if not isinstance(config_cov, dict):
+        config_cov = {}
+    if config_cov:
+        config_cov["invariant_holds"] = (
+            config_cov.get("discovered")
+            == (config_cov.get("platform_convention") or 0)
+            + (config_cov.get("literal_referenced") or 0)
+            + (config_cov.get("unreferenced") or 0)
+            + (config_cov.get("excluded_lockfile") or 0)
+        )
+    if config_cov.get("invariant_holds") is False:
+        warnings.append(
+            "config coverage invariant broken: discovered "
+            f"{config_cov.get('discovered')} != platform "
+            f"{config_cov.get('platform_convention')} + literal "
+            f"{config_cov.get('literal_referenced')} + unreferenced "
+            f"{config_cov.get('unreferenced')} + excluded_lockfile "
+            f"{config_cov.get('excluded_lockfile')}"
+        )
+    coverage["warnings"] = warnings
 
     applied: List[Dict[str, Any]] = []
     for result in results.values():

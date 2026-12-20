@@ -534,6 +534,12 @@ def build_config_coverage(
             "deliberately."
         ),
         "discovered": discovered,
+        "invariant_holds": discovered == (
+            counts["platform_convention"]
+            + counts["literal_referenced"]
+            + counts["unreferenced"]
+            + counts["excluded_lockfile"]
+        ),
         "platform_convention": counts["platform_convention"],
         "literal_referenced": counts["literal_referenced"],
         "unreferenced": counts["unreferenced"],

@@ -3104,7 +3104,16 @@ def _coverage_block(
             "category total (excluded wins over failed); per-reason "
             "counts are multi-label and may sum above the total. "
             "Invariant: files_discovered = files_analyzed + "
-            "files_excluded + files_failed."
+            "files_excluded + files_failed, checked in "
+            "invariant_holds (formal check 2026-12-21: it stands "
+            "on candidate_files equalling the partitioned union, "
+            "so it is verified here, not assumed)."
+        ),
+        # None when discovered was synthesized from the sum: there
+        # is no independent accounting to verify against.
+        "invariant_holds": (
+            discovered == analyzed + files_excluded + files_failed
+            if accounting_available else None
         ),
         "accounting_available": accounting_available,
         "ignore_dirs": sorted(
