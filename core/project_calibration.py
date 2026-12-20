@@ -965,7 +965,7 @@ def suggest_calibration_candidates(
         kind: str,
         pattern: str,
         reason: str,
-        evidence: str,
+        evidence: Any,
         confidence: float,
         *,
         entry_kind: str = "",
@@ -1007,19 +1007,37 @@ def suggest_calibration_candidates(
         })
 
     if config is not None:
-        audit = audit_calibration_rules(config, rel_paths, scan_root=root_abs)
-        for stale in audit["stale_rules"]:
+        # Audit universe must be pre-exclude discovered paths, the
+        # same universe status/prune use. Auditing against graph
+        # vertices (post-exclude) makes a working exclude_paths rule
+        # look stale: the files it matches were removed by the rule
+        # itself. The graph already carries that audit.
+        graph_cal = shared_graph.get("calibration") or {}
+        if graph_cal.get("valid") and "stale_rules" in graph_cal:
+            stale_rules = graph_cal["stale_rules"]
+        else:
+            audit = audit_calibration_rules(
+                config, rel_paths, scan_root=root_abs
+            )
+            stale_rules = audit["stale_rules"]
+        for stale in stale_rules:
             label = stale.get("pattern") or stale.get("file_pattern") or stale.get("prefix") or ""
             _add_candidate(
                 "prune",
                 stale["section"],
                 label,
                 f"Existing {stale['section']} rule matches zero source files",
-                str(stale),
+                stale,
                 0.95,
             )
 
     test_dir_markers = ("/test/", "/tests/", "/__tests__/", "/e2e/", "/androidTest/", "/src/test/")
+    # A file whose name declares it a test (*.spec.*, *.test.*,
+    # *_test.*, test_*) is a test, not a shared helper: never offer
+    # test_helper for it, however isolated it is.
+    test_name_re = re.compile(
+        r"(\.(spec|test)\.[^.]+$|_test\.[^.]+$|^test_.+\.[^.]+$)"
+    )
     for finding in orphan_result.get("findings", []) or []:
         fp = finding.get("file")
         if not isinstance(fp, str) or not fp:
@@ -1029,7 +1047,8 @@ def suggest_calibration_candidates(
         content = file_map.get(fp, "")
         base = os.path.basename(rel).lower()
 
-        if any(m in norm_wrapped for m in test_dir_markers):
+        if any(m in norm_wrapped for m in test_dir_markers) \
+                and not test_name_re.search(base):
             _add_candidate(
                 "add",
                 "test_helper",
@@ -1083,7 +1102,7 @@ def suggest_calibration_candidates(
         rel = repo_relative_path(fp, scan_root)
         norm_wrapped = "/" + rel.lower()
         base = os.path.basename(rel).lower()
-        if ftype == "isolated_test":
+        if ftype == "isolated_test" and not test_name_re.search(base):
             _add_candidate(
                 "add",
                 "test_helper",

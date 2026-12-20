@@ -667,5 +667,96 @@ class ProjectCalibrationTests(unittest.TestCase):
             self.assertEqual(json.loads(out_c2)["unified_summary"]["calibration_stale_count"], 0)
 
 
+class SuggestConsistencyTests(unittest.TestCase):
+    """Findings 2026-12-21: suggest contradicted status/prune."""
+
+    def _repo(self, root: Path) -> None:
+        (root / "src" / "ui").mkdir(parents=True)
+        (root / "src" / "main.ts").write_text(
+            "export const main = 1;\n", encoding="utf-8"
+        )
+        (root / "src" / "ui" / "button.tsx").write_text(
+            "export const Button = 1;\n", encoding="utf-8"
+        )
+        (root / "src" / "gateway.types.ts").write_text(
+            "declare global { interface Window { gw: string } }\n"
+            "export {};\n",
+            encoding="utf-8",
+        )
+        (root / "src" / "turn-fallback.spec.ts").write_text(
+            "const fake = () => 1;\n"
+            "describe('fallback', () => { it('works', () => fake()); });\n",
+            encoding="utf-8",
+        )
+        cfg = empty_calibration_config()
+        cfg["exclude_paths"] = [{
+            "pattern": "src/ui/**",
+            "reason": "pre-bundled ui primitives excluded from graph",
+            "added_by": "agent",
+        }]
+        cfg["entrypoints"] = [{
+            "pattern": "src/gateway.types.ts",
+            "reason": "ambient module augmentation via tsconfig",
+            "kind": "custom",
+            "added_by": "agent",
+        }]
+        write_project_calibration(str(root), cfg)
+
+    def test_suggest_agrees_with_status_and_evidence_is_object(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._repo(root)
+            rc_s, out_s = _run_cli("calibrate", "status", str(root), "--json")
+            self.assertEqual(rc_s, 0)
+            self.assertEqual(json.loads(out_s)["stale_count"], 0)
+            rc, out = _run_cli("calibrate", "suggest", str(root), "--json")
+            self.assertEqual(rc, 0)
+            candidates = json.loads(out)["candidates"]
+            # Working exclude rule is not offered for prune, and the
+            # isolated *.spec.ts is not offered as test_helper.
+            self.assertEqual(candidates, [])
+
+    def test_stale_prune_evidence_is_json_object(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._repo(root)
+            cfg = load_project_calibration(str(root))["config"]
+            cfg["exclude_paths"].append({
+                "pattern": "src/gone/**",
+                "reason": "pattern whose files were deleted long ago",
+                "added_by": "agent",
+            })
+            write_project_calibration(str(root), cfg)
+            rc, out = _run_cli("calibrate", "suggest", str(root), "--json")
+            self.assertEqual(rc, 0)
+            prunes = [
+                c for c in json.loads(out)["candidates"]
+                if c["action"] == "prune"
+            ]
+            self.assertEqual(len(prunes), 1)
+            self.assertEqual(prunes[0]["pattern"], "src/gone/**")
+            self.assertIsInstance(prunes[0]["evidence"], dict)
+            self.assertEqual(
+                prunes[0]["evidence"]["reason"],
+                "matched_zero_source_files",
+            )
+
+    def test_ambient_declaration_not_high_influence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._repo(root)
+            graph = build_shared_graph(str(root))
+            result = analyze_test_reachability(graph)
+            flagged = {
+                f.get("file", "").rsplit("/", 1)[-1]
+                for f in result["findings"]
+                if f["type"] == "high_influence_without_test_path"
+            }
+            self.assertNotIn("gateway.types.ts", flagged)
+            self.assertEqual(
+                result["summary"]["ambient_declaration_excluded"], 1
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
