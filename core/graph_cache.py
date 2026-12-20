@@ -348,6 +348,30 @@ def _valid_parse_items(value: Any) -> bool:
     return True
 
 
+def _record_integrity_hash(record: Dict[str, Any]) -> str:
+    """Bind derived parse facts to the content they were parsed from.
+
+    Formal cache-equivalence check (2026-12-21): warm == cold only
+    if each record is faithful, parse_items == parse(content), and
+    nothing guarded that. Shape validation alone let a tampered or
+    partially corrupted parse_items through for one wrong graph.
+    This hash makes any later edit to content, imports, or
+    parse_items detectable at load, in hit and partial runs alike,
+    without re-parsing (which would erase the B0 saving).
+    """
+    payload = json.dumps(
+        {
+            "content_sha256": record.get("content_sha256"),
+            "imports": record.get("imports"),
+            "parse_items": record.get("parse_items"),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def _validate_record(record: Any) -> bool:
     if not isinstance(record, dict):
         return False
@@ -361,7 +385,9 @@ def _validate_record(record: Any) -> bool:
         return False
     if not _valid_stat(record.get("stat")):
         return False
-    return record.get("content_sha256") == _content_hash(content)
+    if record.get("content_sha256") != _content_hash(content):
+        return False
+    return record.get("record_integrity_sha256") == _record_integrity_hash(record)
 
 
 def _load_cache(
@@ -436,13 +462,15 @@ def _read_record(
         for item in parse_items
         if item.get("raw_import")
     ]
-    return {
+    record = {
         "stat": final_stat,
         "content": content,
         "imports": imports,
         "parse_items": parse_items,
         "content_sha256": _content_hash(content),
     }
+    record["record_integrity_sha256"] = _record_integrity_hash(record)
+    return record
 
 
 def _write_cache(
@@ -660,9 +688,24 @@ def build_cached_shared_graph(
         and cached_payload is not None
         and cached_payload.get("graph_content_signature") != signature
     ):
-        status = "recovered"
-        metrics["status"] = status
-        metrics["recovery_reason"] = "cache_graph_signature_mismatch"
+        # A hit whose graph no longer matches the stored signature
+        # means the snapshot was not faithful (formal check
+        # 2026-12-21: ghost import returned for one run). Relabeling
+        # is not recovery — discard the snapshot and rebuild from
+        # files before returning anything.
+        rebuilt = build_cached_shared_graph(
+            scan_root,
+            ignore_dirs=ignored,
+            cache_dir=cache_dir,
+            mode="refresh",
+            include_tool_source=include_tool_source,
+        )
+        rebuilt_metrics = rebuilt.get("cache", {})
+        if rebuilt_metrics.get("status") != "write_failed":
+            rebuilt_metrics["status"] = "recovered"
+        rebuilt_metrics["recovery_reason"] = "cache_graph_signature_mismatch"
+        rebuilt["cache"] = rebuilt_metrics
+        return rebuilt
 
     should_write = status != "hit" or bool(metrics["read_failures"])
     if should_write:
