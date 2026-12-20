@@ -362,5 +362,64 @@ class ConfigCoverageTests(unittest.TestCase):
             self.assertEqual(block["bucket_truncated_count"], 0)
 
 
+class CandidateIndexEquivalenceTests(unittest.TestCase):
+    """A2 candidate prefilter must not change consulted evidence.
+
+    The candidate index restricted to consulted tokens equals the
+    full index restricted the same way — index buckets, truncation
+    set, and _literal_hits output — on adversarial synthetic texts
+    (suffix paths, ../ and / prefixes, trailing dots, generic
+    basenames, config-to-config, bucket exactly at and over cap).
+    """
+
+    RELS = {
+        "a/custom.json", "cfg/config.json", "android/host/tsconfig.json",
+        "scripts/deploy.sh", "Makefile", ".postcssrc.json",
+    }
+
+    def _texts(self):
+        texts = {
+            "src/main.ts": (
+                "load('a/custom.json')\nload('./a/custom.json')\n"
+                "load('../a/custom.json')\nload('/a/custom.json')\n"
+                "load('custom.json')\nload('./custom.json')\n"
+                "see host/tsconfig.json and tsconfig.json.\n"
+                "run scripts/deploy.sh then ./deploy.sh\n"
+                "bare Makefile and ./Makefile\n"
+                "config.json cfg/config.json ./cfg/config.json\n"
+                ".postcssrc.json noise token.with.dots a/b/c.py\n"
+            ),
+            "a/custom.json": "self custom.json a/custom.json\n" * 6,
+            "cfg/other.yaml": "ref: ../scripts/deploy.sh\n",
+        }
+        # Bucket over cap for one candidate, exactly at cap for
+        # another: truncation accounting must agree.
+        for i in range(40):
+            texts[f"src/g{i:03d}.ts"] = "load('custom.json')\n" * 2
+        for i in range(32):
+            texts[f"src/h{i:03d}.ts"] = "load('deploy.sh')\n" * 2
+        return texts
+
+    def test_candidate_index_equals_full_index_on_consulted(self):
+        from core.config_coverage import (
+            _candidate_tokens, _literal_hits,
+            _token_index_with_truncation,
+        )
+        texts = self._texts()
+        candidates = _candidate_tokens(self.RELS)
+        full, full_trunc = _token_index_with_truncation(texts)
+        cand, cand_trunc = _token_index_with_truncation(texts, candidates)
+        self.assertEqual(
+            cand, {t: h for t, h in full.items() if t in candidates}
+        )
+        self.assertEqual(cand_trunc, full_trunc & candidates)
+        for rel in self.RELS:
+            self.assertEqual(
+                _literal_hits(rel, cand, exclude={rel}),
+                _literal_hits(rel, full, exclude={rel}),
+                rel,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

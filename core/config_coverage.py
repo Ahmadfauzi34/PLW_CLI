@@ -205,8 +205,29 @@ def _normalize_token(token: str) -> str:
     return token
 
 
+def _candidate_tokens(rels: Set[str]) -> Set[str]:
+    """Every normalized token _literal_hits can consult for rels.
+
+    Mirrors the consulted set exactly: ``./rel``, ``rel``, every
+    suffix path of rel (with and without ``./``), and the bare
+    basename with and without ``./``. Generic basenames are
+    included: _literal_hits skips them, but shell references share
+    this derivation and a generic shell name still counts there;
+    storing a few extra buckets is harmless, missing one is not.
+    """
+    candidates: Set[str] = set()
+    for rel in rels:
+        parts = rel.split("/")
+        for start in range(len(parts)):
+            suffix = "/".join(parts[start:])
+            candidates.add(suffix)
+            candidates.add("./" + suffix)
+    return candidates
+
+
 def _token_index_with_truncation(
     texts: Dict[str, str],
+    candidates: Optional[Set[str]] = None,
 ) -> Tuple[Dict[str, List[Tuple[str, int]]], Set[str]]:
     """Token index plus the tokens whose bucket dropped hits.
 
@@ -225,11 +246,38 @@ def _token_index_with_truncation(
     index: Dict[str, List[Tuple[str, int]]] = {}
     per_file: Dict[str, Dict[str, int]] = {}
     truncated: Set[str] = set()
+    # Candidate prefilter (A2, grill 2026-12-20): when the consulted
+    # token set is known up front, only those tokens are stored.
+    # Every candidate contains its rel's basename, so a line with no
+    # candidate basename cannot hold a candidate token and skips
+    # findall entirely; within a surviving line, a raw token whose
+    # last path segment is no candidate basename skips normalize.
+    line_prefilter: Optional[re.Pattern] = None
+    candidate_basenames: Set[str] = set()
+    if candidates is not None:
+        candidate_basenames = {
+            token.rsplit("/", 1)[-1] for token in candidates
+        }
+        if candidate_basenames:
+            line_prefilter = re.compile(
+                "|".join(
+                    re.escape(base)
+                    for base in sorted(candidate_basenames)
+                )
+            )
     for path in sorted(texts):
         for lineno, line in enumerate(texts[path].splitlines(), 1):
+            if line_prefilter is not None and not line_prefilter.search(line):
+                continue
             for raw in _TOKEN_RE.findall(line):
+                if candidates is not None:
+                    last = raw.rsplit("/", 1)[-1].rstrip(".")
+                    if last not in candidate_basenames:
+                        continue
                 token = _normalize_token(raw)
                 if not token or "/" not in token and "." not in token:
+                    continue
+                if candidates is not None and token not in candidates:
                     continue
                 hits = index.setdefault(token, [])
                 counts = per_file.setdefault(token, {})
@@ -247,9 +295,10 @@ def _token_index_with_truncation(
 
 def _token_index(
     texts: Dict[str, str],
+    candidates: Optional[Set[str]] = None,
 ) -> Dict[str, List[Tuple[str, int]]]:
     """Path-like literal token -> [(file, line)] over given texts."""
-    index, _truncated = _token_index_with_truncation(texts)
+    index, _truncated = _token_index_with_truncation(texts, candidates)
     return index
 
 
@@ -368,7 +417,9 @@ def build_config_coverage(
 
     texts = dict(code_texts)
     texts.update(config_texts)
-    index, truncated_tokens = _token_index_with_truncation(texts)
+    index, truncated_tokens = _token_index_with_truncation(
+        texts, _candidate_tokens(set(rel_files))
+    )
 
     items: List[Dict[str, Any]] = []
     counts = {
@@ -425,7 +476,9 @@ def build_config_coverage(
     # Makefile/config literal references to graph shell scripts:
     # raises a shell entrypoint candidate to referenced (B1 limit).
     shell_references: Dict[str, List[Dict[str, Any]]] = {}
-    config_index = _token_index(config_texts)
+    config_index = _token_index(
+        config_texts, _candidate_tokens(set(shell_rel_paths))
+    )
     for rel in sorted(shell_rel_paths):
         hits = _literal_hits(rel, config_index, exclude=set())
         if hits:
