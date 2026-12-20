@@ -104,7 +104,9 @@ def _module_producer_payload(module: Any, read_source: bool = True) -> bytes:
         ):
             digest.update(name.encode("utf-8"))
             digest.update(b"\0")
-            digest.update(repr(value).encode("utf-8"))
+            # sorted: frozenset repr order follows the per-process
+            # hash seed and would change the identity every run.
+            digest.update(repr(sorted(value, key=repr)).encode("utf-8"))
         elif (
             isinstance(value, str)
             and not name.startswith("__")
@@ -123,28 +125,29 @@ def _module_producer_payload(module: Any, read_source: bool = True) -> bytes:
 
 
 def _normalized_code_bytes(code: Any, module_name: str) -> bytes:
-    """Marshal a code object with run-varying filenames erased.
+    """Marshal a code object with run-varying parts erased.
 
     co_filename inside a PyInstaller onefile points into a fresh
-    temp extraction dir per run; hashing it raw would change the
-    parser version on every invocation.
+    temp extraction dir per run, and frozenset constants marshal in
+    hash-seed order; hashing either raw would change the parser
+    version on every invocation (cache always miss in the binary).
     """
-    constants = tuple(
-        _normalized_code(constant, module_name)
-        if inspect.iscode(constant)
-        else constant
-        for constant in code.co_consts
-    )
-    return marshal.dumps(
-        code.replace(co_filename=module_name, co_consts=constants)
-    )
+    return marshal.dumps(_normalized_code(code, module_name))
+
+
+def _normalized_constant(constant: Any, module_name: str) -> Any:
+    if inspect.iscode(constant):
+        return _normalized_code(constant, module_name)
+    if isinstance(constant, frozenset):
+        return ("__frozenset__", tuple(sorted(constant, key=repr)))
+    if isinstance(constant, tuple):
+        return tuple(_normalized_constant(item, module_name) for item in constant)
+    return constant
 
 
 def _normalized_code(code: Any, module_name: str) -> Any:
     constants = tuple(
-        _normalized_code(constant, module_name)
-        if inspect.iscode(constant)
-        else constant
+        _normalized_constant(constant, module_name)
         for constant in code.co_consts
     )
     return code.replace(co_filename=module_name, co_consts=constants)
