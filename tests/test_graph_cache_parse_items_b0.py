@@ -154,6 +154,30 @@ class GraphCacheParseItemsB0Tests(unittest.TestCase):
             gc._module_producer_payload(language_semantics, read_source=False),
         )
 
+    def test_digest_stable_across_frozen_temp_paths(self):
+        # PyInstaller onefile extracts to a fresh temp dir per run:
+        # co_filename and path-valued globals vary, and hashing them
+        # raw made every binary run a cache miss (CI smoke case 6).
+        import types
+
+        def make_module(filename, tool_root):
+            module = types.ModuleType("fake_producer")
+            code = compile(
+                "def parse(x):\n    return x + 1\n", filename, "exec",
+            )
+            exec(code, module.__dict__)
+            module.__dict__["parse"].__module__ = "fake_producer"
+            module.__dict__["_TOOL_ROOT"] = tool_root
+            module.__dict__["_CORPUS_ROOTS"] = (tool_root + "/fixtures",)
+            return module
+
+        a = make_module("/tmp/_MEIaaa/fake_producer.py", "/tmp/_MEIaaa")
+        b = make_module("/tmp/_MEIbbb/fake_producer.py", "/tmp/_MEIbbb")
+        self.assertEqual(
+            gc._module_producer_payload(a, read_source=False),
+            gc._module_producer_payload(b, read_source=False),
+        )
+
     def test_old_schema_payload_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = os.path.join(tmp, "repo")

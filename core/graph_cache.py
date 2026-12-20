@@ -90,17 +90,64 @@ def _module_producer_payload(module: Any, read_source: bool = True) -> bytes:
         if inspect.isfunction(value) and value.__module__ == module.__name__:
             digest.update(name.encode("utf-8"))
             digest.update(b"\0")
-            digest.update(marshal.dumps(value.__code__))
+            digest.update(_normalized_code_bytes(value.__code__, module.__name__))
         elif isinstance(value, re.Pattern):
             digest.update(name.encode("utf-8"))
             digest.update(b"\0")
             digest.update(value.pattern.encode("utf-8"))
             digest.update(str(value.flags).encode("utf-8"))
-        elif isinstance(value, (str, tuple, frozenset)) and not name.startswith("__"):
+        elif (
+            isinstance(value, (tuple, frozenset))
+            and not name.startswith("__")
+            and "/" not in repr(value)
+            and "\\" not in repr(value)
+        ):
             digest.update(name.encode("utf-8"))
             digest.update(b"\0")
             digest.update(repr(value).encode("utf-8"))
+        elif (
+            isinstance(value, str)
+            and not name.startswith("__")
+            and len(value) <= 128
+            and "/" not in value
+            and "\\" not in value
+        ):
+            # Short identifier-like constants only. Path-valued
+            # globals (tool root under a PyInstaller temp dir)
+            # change every run and would make the cache identity
+            # unstable — always-miss in the frozen binary.
+            digest.update(name.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(value.encode("utf-8"))
     return digest.digest()
+
+
+def _normalized_code_bytes(code: Any, module_name: str) -> bytes:
+    """Marshal a code object with run-varying filenames erased.
+
+    co_filename inside a PyInstaller onefile points into a fresh
+    temp extraction dir per run; hashing it raw would change the
+    parser version on every invocation.
+    """
+    constants = tuple(
+        _normalized_code(constant, module_name)
+        if inspect.iscode(constant)
+        else constant
+        for constant in code.co_consts
+    )
+    return marshal.dumps(
+        code.replace(co_filename=module_name, co_consts=constants)
+    )
+
+
+def _normalized_code(code: Any, module_name: str) -> Any:
+    constants = tuple(
+        _normalized_code(constant, module_name)
+        if inspect.iscode(constant)
+        else constant
+        for constant in code.co_consts
+    )
+    return code.replace(co_filename=module_name, co_consts=constants)
 
 
 @functools.lru_cache(maxsize=1)
