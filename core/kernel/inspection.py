@@ -439,6 +439,24 @@ def kernel_analyze(
             cal_suppression_stale_rules
         )
         unified_summary["calibration_policy_stale_rules"] = policy_stale_rules
+        # Stale fail rules gate --fail-on-policy (formal policy check
+        # 2026-12-21): a fail rule that can never match — typo
+        # analyzer, dead file_pattern — must not exit 0. Union of
+        # match-level and file-level staleness, deduped by rule id.
+        _stale_fail_ids = {
+            rule.get("rule_id")
+            for rule in policy_stale_rules
+            if isinstance(rule, dict) and rule.get("verdict") == "fail"
+        } | {
+            rule.get("rule_id")
+            for rule in (cal_graph.get("stale_rules") or [])
+            if isinstance(rule, dict)
+            and rule.get("section") == "policy_rules"
+            and rule.get("verdict") == "fail"
+        }
+        unified_summary["calibration_policy_stale_fail_count"] = len(
+            _stale_fail_ids
+        )
 
     if findings_limit is _CHECK_LIMIT_AUTO:
         effective_limit: Optional[int] = (
@@ -660,6 +678,7 @@ def _policy_summary(
             stale_rules.append({
                 "section": "policy_rules",
                 "rule_id": rule.get("id"),
+                "verdict": rule.get("verdict"),
                 "analyzer": rule.get("analyzer") or None,
                 "type": rule.get("type") or None,
                 "file_pattern": rule.get("file_pattern") or None,
@@ -680,6 +699,9 @@ def _policy_summary(
         "warn_inventory": split["inventory"]["warn"],
         "warn_correlations": split["correlations"]["warn"],
         "stale_count": len(stale_rules),
+        "stale_fail_count": sum(
+            1 for rule in stale_rules if rule.get("verdict") == "fail"
+        ),
         "stale_rules": stale_rules,
     }
 

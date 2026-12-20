@@ -852,9 +852,10 @@ def cmd_check(args: List[str]) -> int:
     parser.add_argument("--all", action="store_true", dest="all_findings", help="show every finding")
     parser.add_argument(
         "--fail-on-policy", action="store_true", dest="fail_on_policy",
-        help="Exit 2 when a project-declared policy rule verdict is fail "
-             "(or calibration is present but invalid). Without this flag "
-             "check never fails on observations.",
+        help="Exit 2 when a project-declared policy rule verdict is fail, "
+             "a fail rule is stale (can never match), or calibration is "
+             "present but invalid. Without this flag check never fails "
+             "on observations.",
     )
     parser.add_argument(
         "--baseline", default=None,
@@ -1008,7 +1009,20 @@ def cmd_check(args: List[str]) -> int:
             summary.get("calibration_present")
             and not summary.get("calibration_valid", True)
         )
-        if verdicts.get("fail", 0) > 0 or calibration_invalid:
+        # A stale fail rule (typo analyzer, dead file_pattern) can
+        # never match, so it never produces a fail verdict; gating
+        # on verdicts alone exited 0 (formal policy check
+        # 2026-12-21). Fail-closed means it gates too.
+        stale_fail = summary.get("calibration_policy_stale_fail_count")
+        if stale_fail is None:
+            stale_fail = (summary.get("policy") or {}).get(
+                "stale_fail_count", 0
+            )
+        if (
+            verdicts.get("fail", 0) > 0
+            or int(stale_fail or 0) > 0
+            or calibration_invalid
+        ):
             return 2
     return 0
 

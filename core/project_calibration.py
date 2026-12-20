@@ -622,6 +622,7 @@ def audit_calibration_rules(
             stale_rules.append({
                 "section": "policy_rules",
                 "rule_id": item.get("id"),
+                "verdict": item.get("verdict"),
                 "file_pattern": pat,
                 "reason": "matched_zero_source_files",
             })
@@ -771,9 +772,9 @@ def policy_rule_matches(
 
     A rule matches when every selector it declares matches: analyzer,
     observation type, and file_pattern (against file, or every file of
-    a multi-file subject). Exposed separately from first-match
+    a multi-file subject). Exposed separately from verdict
     assignment so staleness can be judged by matching, not winning:
-    an overlapping rule that loses to an earlier rule is not stale.
+    an overlapping rule that loses to a stronger verdict is not stale.
     """
     if not isinstance(rule, dict):
         return False
@@ -808,18 +809,28 @@ def match_policy_rule(
     rules: Sequence[Dict[str, Any]],
     scan_root: str,
 ) -> Optional[Dict[str, Any]]:
-    """First declared policy rule matching an observation, or None.
+    """Strongest declared policy verdict matching an observation.
 
     No rule -> no verdict: PLW does not judge on its own behalf.
+    Among matching rules the strongest verdict wins (fail over
+    warn), first declared among equals: declaration order must not
+    silently disarm a fail gate (formal policy check 2026-12-21 —
+    warn declared before an identical-selector fail exited 0).
     """
+    best: Optional[Dict[str, Any]] = None
     for rule in rules:
-        if policy_rule_matches(rule, analyzer_name, finding, scan_root):
-            return {
-                "rule_id": rule.get("id"),
-                "verdict": rule.get("verdict"),
-                "reason": rule.get("reason"),
-            }
-    return None
+        if not policy_rule_matches(rule, analyzer_name, finding, scan_root):
+            continue
+        candidate = {
+            "rule_id": rule.get("id"),
+            "verdict": rule.get("verdict"),
+            "reason": rule.get("reason"),
+        }
+        if best is None or (
+            candidate["verdict"] == "fail" and best["verdict"] != "fail"
+        ):
+            best = candidate
+    return best
 
 
 def apply_finding_suppressions(
