@@ -213,7 +213,13 @@ class GraphCacheParseItemsB0Tests(unittest.TestCase):
             "raw_import": "os", "import_nature": "runtime",
             "symbols": [], "semantic_usages": [],
         }]
+        good["record_integrity_sha256"] = gc._record_integrity_hash(good)
         self.assertTrue(gc._validate_record(good))
+        # Faithfulness binding: editing parse facts without the
+        # integrity hash invalidates the record (formal 2026-12-21).
+        ghost = copy.deepcopy(good)
+        ghost["parse_items"][0]["raw_import"] = "ghost_module"
+        self.assertFalse(gc._validate_record(ghost))
         # Typed fields downstream assumes must not slip through with
         # wrong types from a corrupt payload.
         for key, bad_value in (
@@ -224,7 +230,83 @@ class GraphCacheParseItemsB0Tests(unittest.TestCase):
         ):
             bad = copy.deepcopy(good)
             bad["parse_items"][0][key] = bad_value
+            bad["record_integrity_sha256"] = gc._record_integrity_hash(bad)
             self.assertFalse(gc._validate_record(bad), key)
+
+    def _tamper_cache(self, cache_dir, mutate):
+        for name in os.listdir(cache_dir):
+            path = os.path.join(cache_dir, name)
+            with open(path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+            mutate(payload)
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+
+    def test_tampered_parse_items_never_reaches_graph(self):
+        # Formal falsifier 2026-12-21: shape-valid ghost import in a
+        # cached record (content/hash/stat untouched) was returned
+        # in the graph for exactly one run.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "repo")
+            cache_dir = os.path.join(tmp, "cache")
+            self._fixture(root)
+            gc.build_cached_shared_graph(root, cache_dir=cache_dir)
+
+            def ghost(payload):
+                for path, record in payload["files"].items():
+                    if path.endswith("b.py"):
+                        record["parse_items"] = [{
+                            "raw_import": "ghost_module",
+                            "import_nature": "runtime",
+                            "symbols": [], "semantic_usages": [],
+                        }]
+                        record["imports"] = ["ghost_module"]
+
+            self._tamper_cache(cache_dir, ghost)
+            recovered = gc.build_cached_shared_graph(root, cache_dir=cache_dir)
+            self.assertEqual(recovered["cache"]["status"], "recovered")
+            self.assertNotIn("ghost_module", json.dumps(recovered))
+            off = gc.build_cached_shared_graph(
+                root, cache_dir=cache_dir, mode="off")
+            self.assertEqual(_strip_volatile(recovered), _strip_volatile(off))
+            # And the next run is a clean hit again.
+            hit = gc.build_cached_shared_graph(root, cache_dir=cache_dir)
+            self.assertEqual(hit["cache"]["status"], "hit")
+
+    def test_signature_mismatch_rebuilds_before_return(self):
+        # Second layer: even a record whose integrity hash was
+        # recomputed after tampering cannot survive a pure hit whose
+        # graph signature no longer matches the stored one. (On a
+        # partial run no signature comparison exists; that residue
+        # is documented in _record_integrity_hash.)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "repo")
+            cache_dir = os.path.join(tmp, "cache")
+            self._fixture(root)
+            gc.build_cached_shared_graph(root, cache_dir=cache_dir)
+
+            def ghost_signed(payload):
+                for path, record in payload["files"].items():
+                    if path.endswith("b.py"):
+                        record["parse_items"] = [{
+                            "raw_import": "ghost_module",
+                            "import_nature": "runtime",
+                            "symbols": [], "semantic_usages": [],
+                        }]
+                        record["imports"] = ["ghost_module"]
+                        record["record_integrity_sha256"] = (
+                            gc._record_integrity_hash(record))
+
+            self._tamper_cache(cache_dir, ghost_signed)
+            recovered = gc.build_cached_shared_graph(root, cache_dir=cache_dir)
+            self.assertEqual(recovered["cache"]["status"], "recovered")
+            self.assertEqual(
+                recovered["cache"]["recovery_reason"],
+                "cache_graph_signature_mismatch")
+            self.assertNotIn("ghost_module", json.dumps(recovered))
+            off = gc.build_cached_shared_graph(
+                root, cache_dir=cache_dir, mode="off")
+            self.assertEqual(_strip_volatile(recovered), _strip_volatile(off))
 
 
 if __name__ == "__main__":
