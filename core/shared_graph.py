@@ -3109,8 +3109,11 @@ def _coverage_block(
             "on candidate_files equalling the partitioned union, "
             "so it is verified here, not assumed)."
         ),
+        # None when discovered was synthesized from the sum: there
+        # is no independent accounting to verify against.
         "invariant_holds": (
             discovered == analyzed + files_excluded + files_failed
+            if accounting_available else None
         ),
         "accounting_available": accounting_available,
         "ignore_dirs": sorted(

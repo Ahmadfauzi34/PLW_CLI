@@ -282,8 +282,9 @@ def _format_check_output(result: Dict[str, Any], as_json: bool = False) -> None:
     _config_cov = coverage.get("config") or {}
     if _config_cov.get("discovered"):
         _bucket_truncated = _config_cov.get("bucket_truncated_count") or 0
+        _ceq = "=" if _config_cov.get("invariant_holds") is not False else "!="
         print(
-            "# Config: discovered {d} = platform {p} + literal {l} + "
+            "# Config: discovered {d} " + _ceq + " platform {p} + literal {l} + "
             "unreferenced {u} + excluded lockfile {x}{t} "
             "(outside code invariant; detail: coverage.config)".format(
                 d=_config_cov.get("discovered", "?"),

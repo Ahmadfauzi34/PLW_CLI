@@ -193,7 +193,7 @@ def _coverage_summary(
             "excluded_by_reason": {},
             "failed_by_reason": {},
             "unsupported_extension": {"count": None, "examples": []},
-            "invariant_holds": True,
+            "invariant_holds": None,
         }
 
     results = analyzer_output.get("results", {}) or {}
@@ -228,7 +228,10 @@ def _coverage_summary(
     # upstream accounting assumption, so verify it from the printed
     # counts (also for foreign graphs whose coverage predates the
     # field) and warn visibly instead of letting it break silently.
-    if "invariant_holds" not in coverage:
+    # Always recompute: a stale field on a foreign block must not
+    # outrank the printed counts. None stays None only when there
+    # is no accounting to verify (fallback above).
+    if coverage.get("accounting_available") is not False:
         coverage["invariant_holds"] = (
             coverage.get("files_discovered")
             == (coverage.get("files_analyzed") or 0)
@@ -245,7 +248,17 @@ def _coverage_summary(
             f"{coverage.get('files_failed')}; candidate accounting "
             "does not match the partitioned files"
         )
-    config_cov = coverage.get("config") or {}
+    config_cov = coverage.get("config")
+    if not isinstance(config_cov, dict):
+        config_cov = {}
+    if config_cov:
+        config_cov["invariant_holds"] = (
+            config_cov.get("discovered")
+            == (config_cov.get("platform_convention") or 0)
+            + (config_cov.get("literal_referenced") or 0)
+            + (config_cov.get("unreferenced") or 0)
+            + (config_cov.get("excluded_lockfile") or 0)
+        )
     if config_cov.get("invariant_holds") is False:
         warnings.append(
             "config coverage invariant broken: discovered "
