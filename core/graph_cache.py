@@ -388,15 +388,21 @@ def _valid_derived_facts(value: Any) -> bool:
         for k, v in kotlin["prop_types"].items()
     ):
         return False
-    for key, width in (("extensions", 3), ("members", 3)):
+    # Producer shape: extension rows are all strings; member rows
+    # are [type, member, return-or-None] — only the return may be
+    # None (member exists, return type unknown).
+    for key, nullable_last in (("extensions", False), ("members", True)):
         rows = kotlin.get(key)
         if not isinstance(rows, list):
             return False
         for row in rows:
-            if not isinstance(row, list) or len(row) != width:
+            if not isinstance(row, list) or len(row) != 3:
                 return False
-            if not all(
-                entry is None or isinstance(entry, str) for entry in row
+            if not all(isinstance(entry, str) for entry in row[:2]):
+                return False
+            if not (
+                isinstance(row[2], str)
+                or (nullable_last and row[2] is None)
             ):
                 return False
     return True

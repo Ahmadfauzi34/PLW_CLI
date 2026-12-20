@@ -357,7 +357,7 @@ class DerivedFactsBTests(unittest.TestCase):
             self.assertEqual(
                 _strip_volatile(first), _strip_volatile(off))
 
-    def test_partial_hit_and_calibration_change_identical(self):
+    def test_partial_hit_identical(self):
         with tempfile.TemporaryDirectory() as root, \
                 tempfile.TemporaryDirectory() as cache_dir:
             self._fixture(root)
