@@ -582,8 +582,16 @@ def analyze_test_reachability(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
 
     unreachable_sources = sorted(production_set - reachable_sources)
 
+    ambient_declaration_excluded = 0
     for source_file in unreachable_sources:
         meta = metadata.get(source_file, {})
+        # Ambient declaration files (*.d.ts, *.types.ts) declare
+        # types for the compiler, not runtime behavior a test could
+        # reach; flagging them high-influence is noise. Counted,
+        # never silent.
+        if source_file.lower().endswith((".d.ts", ".types.ts")):
+            ambient_declaration_excluded += 1
+            continue
         if _is_tool_config_file(source_file) and meta.get("fan_in", 0) < 2:
             continue
         if (
@@ -744,6 +752,7 @@ def analyze_test_reachability(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
             "shell_only_testless_components_excluded": (
                 shell_only_testless_excluded
             ),
+            "ambient_declaration_excluded": ambient_declaration_excluded,
             "high_influence_without_test_path": sum(
                 1 for item in findings
                 if item.get("type") == "high_influence_without_test_path"
