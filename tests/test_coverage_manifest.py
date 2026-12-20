@@ -272,5 +272,58 @@ class CoverageManifestTests(unittest.TestCase):
             )
 
 
+class InvariantHoldsTests(unittest.TestCase):
+    """Formal check 2026-12-21: invariant verified, not assumed."""
+
+    def test_consistent_accounting_holds(self) -> None:
+        block = _coverage_block(
+            scan_root_norm="/r",
+            accounting={
+                "candidate_files": 3,
+                "excluded": {"r": ["/r/2"]},
+                "failed": {"r": ["/r/2", "/r/3"]},
+            },
+            collect_facts={},
+            excluded_by_calibration=[],
+            graph_files=["/r/1"],
+            ignore_dirs=set(),
+        )
+        self.assertTrue(block["invariant_holds"])
+
+    def test_inconsistent_candidate_is_visible(self) -> None:
+        block = _coverage_block(
+            scan_root_norm="/r",
+            accounting={
+                "candidate_files": 5,
+                "excluded": {},
+                "failed": {},
+            },
+            collect_facts={},
+            excluded_by_calibration=[],
+            graph_files=["/r/1"],
+            ignore_dirs=set(),
+        )
+        self.assertFalse(block["invariant_holds"])
+        summary = _coverage_summary(
+            {"coverage": block, "summary": {"total_files": 1}},
+            {"results": {}, "errors": {}},
+            None,
+        )
+        self.assertEqual(len(summary["warnings"]), 1)
+        self.assertIn("coverage invariant broken", summary["warnings"][0])
+
+    def test_config_invariant_and_healthy_graph(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="plw_cov_") as tmp:
+            root = Path(tmp)
+            _mixed_repo(root)
+            graph = build_shared_graph(str(root))
+            self.assertTrue(graph["coverage"]["invariant_holds"])
+            self.assertTrue(
+                graph["coverage"]["config"]["invariant_holds"])
+            summary = _coverage_summary(
+                graph, {"results": {}, "errors": {}}, None)
+            self.assertEqual(summary["warnings"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
