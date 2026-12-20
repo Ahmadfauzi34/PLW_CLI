@@ -196,7 +196,7 @@ class CheckGateAndDeltaTests(unittest.TestCase):
              "fail_findings": 0, "fail_inventory": 0,
              "fail_correlations": 0, "warn_findings": 0,
              "warn_inventory": 0, "warn_correlations": 0,
-             "stale_count": 0, "stale_rules": []},
+             "stale_count": 0, "stale_fail_count": 0, "stale_rules": []},
         )
         code, _ = self._check("--fail-on-policy")
         self.assertEqual(code, 0)
@@ -273,7 +273,7 @@ class CheckGateAndDeltaTests(unittest.TestCase):
         )
 
     def test_overlapping_policy_rules_are_not_stale(self):
-        # Second rule matches the same cycle but loses first-match
+        # Second rule matches the same cycle but loses verdict
         # assignment; staleness is judged by matching, not winning.
         overlap = dict(CYCLE_RULE, id="also-no-cycles", verdict="warn")
         self._write_policy([CYCLE_RULE, overlap])
@@ -282,6 +282,58 @@ class CheckGateAndDeltaTests(unittest.TestCase):
         self.assertEqual(policy["stale_count"], 0)
         self.assertEqual(policy["matched_findings"], 1)
         self.assertEqual(policy["fail_findings"], 1)
+
+    def test_warn_declared_before_fail_still_gates(self):
+        # Formal policy check 2026-12-21: first-match let an earlier
+        # warn swallow an identical-selector fail (exit 0). The
+        # strongest verdict wins regardless of declaration order.
+        warn_first = dict(CYCLE_RULE, id="warn-cycles", verdict="warn")
+        self._write_policy([warn_first, CYCLE_RULE])
+        code, out = self._check("--fail-on-policy")
+        self.assertEqual(code, 2)
+        policy = out["unified_summary"]["policy"]
+        self.assertEqual(policy["fail_findings"], 1)
+        self.assertEqual(policy["verdicts"], {"fail": 1, "warn": 0})
+
+    def test_stale_fail_rule_gates_fail_on_policy(self):
+        # A fail rule that can never match (typo analyzer) produced
+        # no verdict and exited 0; fail-closed means it gates.
+        typo = dict(CYCLE_RULE, id="typo-rule", analyzer="topo.cirular")
+        self._write_policy([typo])
+        code, out = self._check("--fail-on-policy")
+        self.assertEqual(code, 2)
+        self.assertEqual(
+            out["unified_summary"]["calibration_policy_stale_fail_count"], 1
+        )
+        # Without the flag, check still never fails on observations.
+        code, _ = self._check()
+        self.assertEqual(code, 0)
+
+    def test_dead_file_pattern_fail_rule_gates(self):
+        # File-level staleness: pattern matches zero source files.
+        # Judged from paths alone, so even a known analyzer that did
+        # not run gates when its fail rule's pattern is dead.
+        dead = dict(
+            CYCLE_RULE, id="dead-pattern", file_pattern="nope/**/*.py",
+        )
+        self._write_policy([dead])
+        code, out = self._check("--fail-on-policy")
+        self.assertEqual(code, 2)
+        self.assertEqual(
+            out["unified_summary"]["calibration_policy_stale_fail_count"], 1
+        )
+
+    def test_stale_warn_rule_does_not_gate(self):
+        typo_warn = dict(
+            CYCLE_RULE, id="typo-warn", analyzer="topo.cirular",
+            verdict="warn",
+        )
+        self._write_policy([typo_warn])
+        code, out = self._check("--fail-on-policy")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            out["unified_summary"]["calibration_policy_stale_fail_count"], 0
+        )
 
     def test_inventory_verdict_split_and_gates(self):
         # A rule matching inventory (dependency_reach rows) raises
