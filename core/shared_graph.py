@@ -15,6 +15,7 @@ discovery manifest dan memasok snapshot file yang tervalidasi; analyzer tetap
 tidak boleh scan filesystem sendiri.
 """
 
+import copy
 import os
 import re
 import json
@@ -1044,7 +1045,18 @@ def _collect_corpus_sources(
         file_map[full_path] = content
         if full_path.endswith(".py") and _python_parse_failed(content):
             facts["parse_failed"].append(full_path)
-        if content:
+        parse_items = record.get("parse_items")
+        if isinstance(parse_items, list) and all(
+            isinstance(item, dict) and isinstance(item.get("raw_import"), str)
+            for item in parse_items
+        ):
+            # Perf B0: cached parse facts are a pure function of
+            # (content, path); reuse instead of re-parsing. Deep
+            # copy because downstream resolution may annotate items,
+            # and the snapshot record must stay pristine for the
+            # next build in this process.
+            file_imports[full_path] = copy.deepcopy(parse_items)
+        elif content:
             file_imports[full_path] = parse_imports_with_nature(content, full_path)
         else:
             file_imports[full_path] = [
@@ -3045,6 +3057,7 @@ def build_shared_graph(
     include_tool_source: bool = False,
     _calibration_discovered_paths: Optional[Sequence[str]] = None,
     _coverage_accounting: Optional[Dict[str, Any]] = None,
+    _calibration_excluded_paths: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """
     Bangun SharedGraph dari satu discovery pass atau snapshot tervalidasi.
@@ -3091,6 +3104,17 @@ def build_shared_graph(
         for ex_fp in excluded_by_calibration:
             file_map.pop(ex_fp, None)
             file_imports.pop(ex_fp, None)
+    if _calibration_excluded_paths:
+        # Cache caller pre-filtered these before the snapshot, so
+        # they never reach the filter above; without merging them
+        # here, calibration.excluded_count read 0 on the cached path
+        # while mode=off reported the real count (grill falsifier:
+        # hit graph identical to off, calibration change included).
+        seen_excluded = set(excluded_by_calibration)
+        for ex_fp in _calibration_excluded_paths:
+            if ex_fp not in seen_excluded:
+                excluded_by_calibration.append(ex_fp)
+                seen_excluded.add(ex_fp)
     all_files_set = set(all_files)
 
     kotlin_index = _build_kotlin_index(

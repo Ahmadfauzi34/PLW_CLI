@@ -11,12 +11,18 @@ the platform supports chmod.
 """
 
 import datetime
+import functools
 import hashlib
+import inspect
 import json
+import marshal
 import os
+import re
+import sys
 import tempfile
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
+import language_semantics as _language_semantics
 from language_semantics import normalize_path as _normalize_path
 from core.project_calibration import (
     filter_excluded_paths as _filter_excluded_paths,
@@ -54,10 +60,125 @@ except ImportError:
 
 # v3: shell source class joins discovery (B1) — caches written
 # without .sh/.bash vertices must not be read as complete.
-CACHE_SCHEMA_VERSION = "shared-graph-cache-v4"
+# v5: records carry full parse_items (perf B0), not only raw import
+# strings, so a cache hit no longer re-parses every file.
+CACHE_SCHEMA_VERSION = "shared-graph-cache-v5"
 LEGACY_CACHE_SCHEMA_VERSIONS = ("shared-graph-cache-v1",)
-STABLE_PARSER_VERSION = f"imports-v3-shell+shared-graph-{SHARED_GRAPH_SCHEMA_VERSION}"
-EXPERIMENTAL_PARSER_VERSION = f"imports-v3-shell-selfhost+shared-graph-{SHARED_GRAPH_SCHEMA_VERSION}"
+
+
+def _module_producer_payload(module: Any, read_source: bool = True) -> bytes:
+    """Bytes that change whenever a producer module's behavior can.
+
+    Source bytes when readable; otherwise (frozen PyInstaller binary,
+    where .py files do not exist on disk) marshal of every function
+    defined in the module plus its pattern/constant globals — the
+    same fallback get_analyzer_engine_signature uses. A constant
+    fallback would make the parser version identical across releases
+    and let a later release read stale parse_items, which is the
+    exact failure the grill condition exists to kill.
+    """
+    if read_source:
+        source_path = inspect.getsourcefile(module) if module else None
+        if source_path and os.path.isfile(source_path):
+            with open(source_path, "rb") as handle:
+                return handle.read()
+    digest = hashlib.sha256()
+    digest.update(repr(tuple(sys.version_info[:3])).encode("utf-8"))
+    namespace = vars(module) if module is not None else {}
+    for name in sorted(namespace):
+        value = namespace[name]
+        if inspect.isfunction(value) and value.__module__ == module.__name__:
+            digest.update(name.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(_normalized_code_bytes(value.__code__, module.__name__))
+        elif isinstance(value, re.Pattern):
+            digest.update(name.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(value.pattern.encode("utf-8"))
+            digest.update(str(value.flags).encode("utf-8"))
+        elif (
+            isinstance(value, (tuple, frozenset))
+            and not name.startswith("__")
+            and "/" not in repr(value)
+            and "\\" not in repr(value)
+        ):
+            digest.update(name.encode("utf-8"))
+            digest.update(b"\0")
+            # sorted: frozenset repr order follows the per-process
+            # hash seed and would change the identity every run.
+            digest.update(repr(sorted(value, key=repr)).encode("utf-8"))
+        elif (
+            isinstance(value, str)
+            and not name.startswith("__")
+            and len(value) <= 128
+            and "/" not in value
+            and "\\" not in value
+        ):
+            # Short identifier-like constants only. Path-valued
+            # globals (tool root under a PyInstaller temp dir)
+            # change every run and would make the cache identity
+            # unstable — always-miss in the frozen binary.
+            digest.update(name.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(value.encode("utf-8"))
+    return digest.digest()
+
+
+def _normalized_code_bytes(code: Any, module_name: str) -> bytes:
+    """Marshal a code object with run-varying parts erased.
+
+    co_filename inside a PyInstaller onefile points into a fresh
+    temp extraction dir per run, and frozenset constants marshal in
+    hash-seed order; hashing either raw would change the parser
+    version on every invocation (cache always miss in the binary).
+    """
+    return marshal.dumps(_normalized_code(code, module_name))
+
+
+def _normalized_constant(constant: Any, module_name: str) -> Any:
+    if inspect.iscode(constant):
+        return _normalized_code(constant, module_name)
+    if isinstance(constant, frozenset):
+        return ("__frozenset__", tuple(sorted(constant, key=repr)))
+    if isinstance(constant, tuple):
+        return tuple(_normalized_constant(item, module_name) for item in constant)
+    return constant
+
+
+def _normalized_code(code: Any, module_name: str) -> Any:
+    constants = tuple(
+        _normalized_constant(constant, module_name)
+        for constant in code.co_consts
+    )
+    return code.replace(co_filename=module_name, co_consts=constants)
+
+
+@functools.lru_cache(maxsize=1)
+def _producer_source_digest() -> str:
+    """Hash the modules that produce cached parse_items.
+
+    The parser version must change whenever the producing code does;
+    a hand-maintained version string is exactly how cached analyzer
+    inventory went stale before analyzer schema v9 (grill condition,
+    2026-12-20). Same pattern as get_analyzer_engine_signature.
+    """
+    digest = hashlib.sha256()
+    digest.update(CACHE_SCHEMA_VERSION.encode("utf-8"))
+    digest.update(SHARED_GRAPH_SCHEMA_VERSION.encode("utf-8"))
+    for module in (_language_semantics, inspect.getmodule(parse_imports_with_nature)):
+        digest.update(str(getattr(module, "__name__", "")).encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(_module_producer_payload(module))
+    return digest.hexdigest()[:16]
+
+
+def _parser_version(include_tool_source: bool) -> str:
+    scope = "selfhost" if include_tool_source else "stable"
+    return f"imports-v4-parse-items-{scope}-{_producer_source_digest()}"
+
+
+STABLE_PARSER_VERSION = _parser_version(False)
+EXPERIMENTAL_PARSER_VERSION = _parser_version(True)
 PARSER_VERSION = STABLE_PARSER_VERSION
 CACHE_MODES = ("auto", "refresh", "off")
 
@@ -181,6 +302,52 @@ def _valid_stat(value: Any) -> bool:
     )
 
 
+_PARSE_ITEM_STR_FIELDS = (
+    "raw_import", "import_nature", "statement", "language",
+    "shell_dynamic_basename",
+)
+_PARSE_ITEM_BOOL_FIELDS = (
+    "is_relative", "wildcard", "cfg_test", "pub_reexport", "rust_mod",
+)
+
+
+def _valid_parse_items(value: Any) -> bool:
+    """Reject malformed cached parse facts so _load_cache recovers.
+
+    Every field downstream code reads with a typed assumption is
+    checked; a corrupt payload must produce a cache rebuild, never
+    a crash mid-resolution.
+    """
+    if not isinstance(value, list):
+        return False
+    for item in value:
+        if not isinstance(item, dict):
+            return False
+        if not isinstance(item.get("raw_import"), str):
+            return False
+        for key in _PARSE_ITEM_STR_FIELDS:
+            if key in item and not isinstance(item[key], str):
+                return False
+        for key in _PARSE_ITEM_BOOL_FIELDS:
+            if key in item and not isinstance(item[key], bool):
+                return False
+        if "alias" in item and item["alias"] is not None and not isinstance(
+            item["alias"], str
+        ):
+            return False
+        if "inline_mod_depth" in item and not isinstance(
+            item["inline_mod_depth"], int
+        ):
+            return False
+        for key in ("symbols", "semantic_usages"):
+            entries = item.get(key, [])
+            if not isinstance(entries, list) or not all(
+                isinstance(entry, str) for entry in entries
+            ):
+                return False
+    return True
+
+
 def _validate_record(record: Any) -> bool:
     if not isinstance(record, dict):
         return False
@@ -189,6 +356,8 @@ def _validate_record(record: Any) -> bool:
     if not isinstance(content, str) or not isinstance(imports, list):
         return False
     if not all(isinstance(value, str) for value in imports):
+        return False
+    if not _valid_parse_items(record.get("parse_items")):
         return False
     if not _valid_stat(record.get("stat")):
         return False
@@ -261,15 +430,17 @@ def _read_record(
 
     if content is None or final_stat is None:
         return None
+    parse_items = parse_imports_with_nature(content, path)
     imports = [
         str(item.get("raw_import", ""))
-        for item in parse_imports_with_nature(content, path)
+        for item in parse_items
         if item.get("raw_import")
     ]
     return {
         "stat": final_stat,
         "content": content,
         "imports": imports,
+        "parse_items": parse_items,
         "content_sha256": _content_hash(content),
     }
 
@@ -394,13 +565,13 @@ def build_cached_shared_graph(
         scan_root, ignored, include_tool_source=include_tool_source
     )
     all_discovered_paths = list(raw_discovered.keys())
+    calibration_excluded_paths: List[str] = []
     if cal_config and cal_config.get("exclude_paths"):
-        kept_paths, excluded_paths = _filter_excluded_paths(all_discovered_paths, scan_root, cal_config)
+        kept_paths, calibration_excluded_paths = _filter_excluded_paths(all_discovered_paths, scan_root, cal_config)
         discovered = {p: raw_discovered[p] for p in kept_paths}
-        if excluded_paths:
-            coverage_accounting["excluded"].setdefault(
-                "calibration_exclude_paths", []
-            ).extend(excluded_paths)
+        # Not merged into coverage_accounting here: build_shared_graph
+        # merges _calibration_excluded_paths into coverage and the
+        # calibration block exactly once, matching mode=off.
     else:
         discovered = raw_discovered
     cached_payload, load_error = _load_cache(cache_path, identity)
@@ -460,7 +631,11 @@ def build_cached_shared_graph(
         )
 
     snapshot = {
-        path: {"content": record["content"], "imports": record["imports"]}
+        path: {
+            "content": record["content"],
+            "imports": record["imports"],
+            "parse_items": record["parse_items"],
+        }
         for path, record in records.items()
     }
     if metrics["read_failures"]:
@@ -476,6 +651,7 @@ def build_cached_shared_graph(
         include_tool_source=include_tool_source,
         _calibration_discovered_paths=all_discovered_paths if cal_config else None,
         _coverage_accounting=coverage_accounting,
+        _calibration_excluded_paths=calibration_excluded_paths,
     )
     signature = graph_content_signature(graph)
     metrics["graph_content_signature"] = signature
