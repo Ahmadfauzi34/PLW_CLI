@@ -114,7 +114,7 @@ class GraphCacheParseItemsB0Tests(unittest.TestCase):
             self.assertEqual(_strip_volatile(after), _strip_volatile(off))
 
     def test_parser_version_hashed_from_producer_source(self):
-        self.assertEqual(gc.CACHE_SCHEMA_VERSION, "shared-graph-cache-v5")
+        self.assertEqual(gc.CACHE_SCHEMA_VERSION, "shared-graph-cache-v6")
         digest = gc._producer_source_digest()
         self.assertEqual(len(digest), 16)
         int(digest, 16)  # hex
@@ -213,8 +213,20 @@ class GraphCacheParseItemsB0Tests(unittest.TestCase):
             "raw_import": "os", "import_nature": "runtime",
             "symbols": [], "semantic_usages": [],
         }]
+        good["derived_facts"] = {
+            "type_shapes": {}, "type_inheritance": {}, "kotlin": None,
+        }
         good["record_integrity_sha256"] = gc._record_integrity_hash(good)
         self.assertTrue(gc._validate_record(good))
+        # Derived facts are integrity-bound the same way.
+        ghost_facts = copy.deepcopy(good)
+        ghost_facts["derived_facts"]["type_shapes"]["Ghost"] = ["x"]
+        self.assertFalse(gc._validate_record(ghost_facts))
+        bad_facts = copy.deepcopy(good)
+        bad_facts["derived_facts"]["kotlin"] = {"package": 7}
+        bad_facts["record_integrity_sha256"] = gc._record_integrity_hash(
+            bad_facts)
+        self.assertFalse(gc._validate_record(bad_facts))
         # Faithfulness binding: editing parse facts without the
         # integrity hash invalidates the record (formal 2026-12-21).
         ghost = copy.deepcopy(good)
@@ -307,6 +319,58 @@ class GraphCacheParseItemsB0Tests(unittest.TestCase):
             off = gc.build_cached_shared_graph(
                 root, cache_dir=cache_dir, mode="off")
             self.assertEqual(_strip_volatile(recovered), _strip_volatile(off))
+
+
+class DerivedFactsBTests(unittest.TestCase):
+    """Perf B remainder: Kotlin/type-shape facts in cache records."""
+
+    def _fixture(self, root):
+        _write(root, "Main.kt",
+               "package com.example\n"
+               "class Main { fun greet(): String = Helper().name() }\n")
+        _write(root, "Helper.kt",
+               "package com.example\n"
+               "class Helper { fun name(): String = \"x\" }\n")
+        _write(root, "shapes.ts",
+               "interface Base { id: number }\n"
+               "interface User extends Base { name: string }\n"
+               "type Admin = User & { role: string };\n")
+
+    def test_hit_reuses_derived_facts_without_rederiving(self):
+        with tempfile.TemporaryDirectory() as root, \
+                tempfile.TemporaryDirectory() as cache_dir:
+            self._fixture(root)
+            first = gc.build_cached_shared_graph(root, cache_dir=cache_dir)
+            with mock.patch(
+                "core.shared_graph.derived_file_facts",
+                wraps=gc.derived_file_facts,
+            ) as spy, mock.patch(
+                "core.graph_cache.derived_file_facts",
+                wraps=gc.derived_file_facts,
+            ) as spy_cache:
+                hit = gc.build_cached_shared_graph(root, cache_dir=cache_dir)
+            self.assertEqual(hit["cache"]["status"], "hit")
+            self.assertEqual(spy.call_count + spy_cache.call_count, 0)
+            off = gc.build_cached_shared_graph(
+                root, cache_dir=cache_dir, mode="off")
+            self.assertEqual(_strip_volatile(hit), _strip_volatile(off))
+            self.assertEqual(
+                _strip_volatile(first), _strip_volatile(off))
+
+    def test_partial_hit_identical(self):
+        with tempfile.TemporaryDirectory() as root, \
+                tempfile.TemporaryDirectory() as cache_dir:
+            self._fixture(root)
+            gc.build_cached_shared_graph(root, cache_dir=cache_dir)
+            _write(root, "Helper.kt",
+                   "package com.example\n"
+                   "class Helper { fun name(): String = \"y\" "
+                   "fun extra(): Int = 1 }\n")
+            partial = gc.build_cached_shared_graph(root, cache_dir=cache_dir)
+            self.assertEqual(partial["cache"]["status"], "partial")
+            off = gc.build_cached_shared_graph(
+                root, cache_dir=cache_dir, mode="off")
+            self.assertEqual(_strip_volatile(partial), _strip_volatile(off))
 
 
 if __name__ == "__main__":

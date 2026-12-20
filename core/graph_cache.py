@@ -39,6 +39,7 @@ try:
         _strip_comments,
         parse_imports_with_nature,
         build_shared_graph,
+        derived_file_facts,
         discover_source_files,
         discover_source_files_with_coverage,
         graph_content_signature,
@@ -52,6 +53,7 @@ except ImportError:
         _strip_comments,
         parse_imports_with_nature,
         build_shared_graph,
+        derived_file_facts,
         discover_source_files,
         discover_source_files_with_coverage,
         graph_content_signature,
@@ -62,7 +64,9 @@ except ImportError:
 # without .sh/.bash vertices must not be read as complete.
 # v5: records carry full parse_items (perf B0), not only raw import
 # strings, so a cache hit no longer re-parses every file.
-CACHE_SCHEMA_VERSION = "shared-graph-cache-v5"
+# v6: records also carry derived_facts (perf B remainder): per-file
+# Kotlin index facts + raw type shapes, pure in (content, path).
+CACHE_SCHEMA_VERSION = "shared-graph-cache-v6"
 LEGACY_CACHE_SCHEMA_VERSIONS = ("shared-graph-cache-v1",)
 
 
@@ -174,7 +178,7 @@ def _producer_source_digest() -> str:
 
 def _parser_version(include_tool_source: bool) -> str:
     scope = "selfhost" if include_tool_source else "stable"
-    return f"imports-v4-parse-items-{scope}-{_producer_source_digest()}"
+    return f"imports-v5-derived-facts-{scope}-{_producer_source_digest()}"
 
 
 STABLE_PARSER_VERSION = _parser_version(False)
@@ -348,6 +352,62 @@ def _valid_parse_items(value: Any) -> bool:
     return True
 
 
+def _valid_derived_facts(value: Any) -> bool:
+    """Shape gate for cached per-file derived facts (perf B)."""
+    if not isinstance(value, dict):
+        return False
+    for key in ("type_shapes", "type_inheritance"):
+        section = value.get(key)
+        if not isinstance(section, dict):
+            return False
+        for name, entries in section.items():
+            if not isinstance(name, str) or not isinstance(entries, list):
+                return False
+            if not all(isinstance(entry, str) for entry in entries):
+                return False
+    kotlin = value.get("kotlin")
+    if kotlin is None:
+        return True
+    if not isinstance(kotlin, dict):
+        return False
+    if not isinstance(kotlin.get("package"), str):
+        return False
+    if not isinstance(kotlin.get("top_names"), list) or not all(
+        isinstance(name, str) for name in kotlin["top_names"]
+    ):
+        return False
+    if not isinstance(kotlin.get("same_pkg"), dict) or not all(
+        isinstance(k, str) and isinstance(v, str)
+        for k, v in kotlin["same_pkg"].items()
+    ):
+        return False
+    if not isinstance(kotlin.get("prop_types"), dict) or not all(
+        isinstance(k, str)
+        and isinstance(v, list)
+        and all(isinstance(t, str) for t in v)
+        for k, v in kotlin["prop_types"].items()
+    ):
+        return False
+    # Producer shape: extension rows are all strings; member rows
+    # are [type, member, return-or-None] — only the return may be
+    # None (member exists, return type unknown).
+    for key, nullable_last in (("extensions", False), ("members", True)):
+        rows = kotlin.get(key)
+        if not isinstance(rows, list):
+            return False
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 3:
+                return False
+            if not all(isinstance(entry, str) for entry in row[:2]):
+                return False
+            if not (
+                isinstance(row[2], str)
+                or (nullable_last and row[2] is None)
+            ):
+                return False
+    return True
+
+
 def _record_integrity_hash(record: Dict[str, Any]) -> str:
     """Bind derived parse facts to the content they were parsed from.
 
@@ -370,6 +430,7 @@ def _record_integrity_hash(record: Dict[str, Any]) -> str:
             "content_sha256": record.get("content_sha256"),
             "imports": record.get("imports"),
             "parse_items": record.get("parse_items"),
+            "derived_facts": record.get("derived_facts"),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -388,6 +449,8 @@ def _validate_record(record: Any) -> bool:
     if not all(isinstance(value, str) for value in imports):
         return False
     if not _valid_parse_items(record.get("parse_items")):
+        return False
+    if not _valid_derived_facts(record.get("derived_facts")):
         return False
     if not _valid_stat(record.get("stat")):
         return False
@@ -473,6 +536,7 @@ def _read_record(
         "content": content,
         "imports": imports,
         "parse_items": parse_items,
+        "derived_facts": derived_file_facts(content, path),
         "content_sha256": _content_hash(content),
     }
     record["record_integrity_sha256"] = _record_integrity_hash(record)
@@ -669,6 +733,7 @@ def build_cached_shared_graph(
             "content": record["content"],
             "imports": record["imports"],
             "parse_items": record["parse_items"],
+            "derived_facts": record["derived_facts"],
         }
         for path, record in records.items()
     }

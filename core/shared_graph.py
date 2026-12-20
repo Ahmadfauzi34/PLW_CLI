@@ -567,10 +567,9 @@ def _parse_body_props(body_str: str) -> Set[str]:
     return props
 
 
-def _extract_type_shapes(
+def _type_shape_raw(
     content: str,
-    known_shapes: Optional[Dict[str, Set[str]]] = None,
-) -> Dict[str, Set[str]]:
+) -> Tuple[Dict[str, Set[str]], Dict[str, List[str]]]:
     """
     Ekstrak nama type/interface dan himpunan property names dengan AST & shape rigor:
     - Menangani kurung kurawal bersarang (brace-matching counter) untuk nested types
@@ -580,7 +579,7 @@ def _extract_type_shapes(
     - Menangani pewarisan interface (interface A extends B)
     """
     if "interface" not in content and "type" not in content:
-        return {}
+        return {}, {}
     clean = _strip_comments(content)
     n = len(clean)
     raw_shapes: Dict[str, Set[str]] = {}
@@ -701,6 +700,14 @@ def _extract_type_shapes(
         if parents:
             inheritance[name] = parents
 
+    return raw_shapes, inheritance
+
+
+def _propagate_type_shapes(
+    raw_shapes: Dict[str, Set[str]],
+    inheritance: Dict[str, List[str]],
+    known_shapes: Optional[Dict[str, Set[str]]] = None,
+) -> Dict[str, Set[str]]:
     # 3. Propagasi inheritance dan utility types
     shapes = {k: set(v) for k, v in raw_shapes.items()}
     for _ in range(5):
@@ -722,6 +729,64 @@ def _extract_type_shapes(
             break
 
     return shapes
+
+
+def _extract_type_shapes(
+    content: str,
+    known_shapes: Optional[Dict[str, Set[str]]] = None,
+) -> Dict[str, Set[str]]:
+    raw_shapes, inheritance = _type_shape_raw(content)
+    return _propagate_type_shapes(raw_shapes, inheritance, known_shapes)
+
+
+def derived_file_facts(content: str, path: str) -> Dict[str, Any]:
+    """Pure per-file derived facts, cacheable in the graph record.
+
+    Perf B remainder: Kotlin index facts and raw type shapes are a
+    pure function of (content, path) — the same contract parse_items
+    already has — so the graph cache stores them and warm builds
+    skip re-deriving them. Corpus-level merging (uniqueness gates,
+    known-shape propagation) still happens every build; only the
+    per-file extraction is reused. JSON-serializable by construction.
+    """
+    raw_shapes, inheritance = _type_shape_raw(content)
+    facts: Dict[str, Any] = {
+        "type_shapes": {
+            name: sorted(props) for name, props in raw_shapes.items()
+        },
+        "type_inheritance": {
+            name: list(parents) for name, parents in inheritance.items()
+        },
+        "kotlin": None,
+    }
+    if path.endswith(".kt"):
+        stripped = _kotlin_strip_comments_and_strings(content)
+        facts["kotlin"] = {
+            "package": _kotlin_package_of(content),
+            "top_names": list(_kotlin_top_level_names(content)),
+            "same_pkg": dict(
+                _kotlin_same_package_declarations(content, _stripped=stripped)
+            ),
+            "extensions": [
+                [recv, member, kind]
+                for (recv, member), kind in _kotlin_extension_declarations(
+                    content, _stripped=stripped
+                ).items()
+            ],
+            "prop_types": {
+                prop: sorted(types)
+                for prop, types in _kotlin_constructor_property_types(
+                    content, _stripped=stripped
+                ).items()
+            },
+            "members": [
+                [type_name, member, ret]
+                for (type_name, member), ret in _kotlin_class_members(
+                    content, _stripped=stripped
+                ).items()
+            ],
+        }
+    return facts
 
 
 def _detect_boundaries(
@@ -1071,6 +1136,7 @@ def _build_kotlin_index(
     file_map: Dict[str, str],
     scan_root_norm: str = "",
     ignore_dirs: Optional[Set[str]] = None,
+    derived_facts: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> _KotlinCorpusIndex:
     """PASS 1.5 (Kotlin K5): Build package, root, top-level symbol, AIDL, and same-package indexes."""
     kotlin_packages: Set[str] = set()
@@ -1094,7 +1160,10 @@ def _build_kotlin_index(
         if _is_kotlin_test_resource_path(_fp):
             continue
         _content = file_map.get(_fp, "")
-        _pkg = _kotlin_package_of(_content)
+        _facts = (derived_facts or {}).get(_fp, {}).get("kotlin")
+        if _facts is None:
+            _facts = derived_file_facts(_content, _fp)["kotlin"]
+        _pkg = _facts["package"]
         if not _pkg:
             continue
         kotlin_packages.add(_pkg)
@@ -1102,30 +1171,20 @@ def _build_kotlin_index(
         _root = _kotlin_source_root(_fp, _pkg)
         if _root and _root not in kotlin_roots:
             kotlin_roots.append(_root)
-        for _name in _kotlin_top_level_names(_content):
+        for _name in _facts["top_names"]:
             kotlin_symbol_index.setdefault((_pkg, _name), _fp)
             kotlin_symbol_owners_raw.setdefault((_pkg, _name), set()).add(_fp)
-        _stripped_kt = _kotlin_strip_comments_and_strings(_content)
-        kotlin_stripped_map[_fp] = _stripped_kt
-        _same_pkg_decls = _kotlin_same_package_declarations(
-            _content, _stripped=_stripped_kt
-        )
-        for _sym, _skind in _same_pkg_decls.items():
+        kotlin_stripped_map[_fp] = _kotlin_strip_comments_and_strings(_content)
+        for _sym, _skind in _facts["same_pkg"].items():
             kotlin_same_pkg_raw.setdefault((_pkg, _sym), {})[_fp] = _skind
             if _skind == "pascal":
                 kotlin_fqn_raw.setdefault((_pkg, _sym), set()).add(_fp)
-        for (_recv, _member), _ekind in _kotlin_extension_declarations(
-            _content, _stripped=_stripped_kt
-        ).items():
+        for _recv, _member, _ekind in _facts["extensions"]:
             kotlin_ext_raw.setdefault((_pkg, _recv, _member), {})[_fp] = _ekind
-        for _prop, _types in _kotlin_constructor_property_types(
-            _content, _stripped=_stripped_kt
-        ).items():
+        for _prop, _types in _facts["prop_types"].items():
             kotlin_prop_types_pkg.setdefault((_pkg, _prop), set()).update(_types)
             kotlin_prop_types_global.setdefault(_prop, set()).update(_types)
-        for (_t, _m), _ret in _kotlin_class_members(
-            _content, _stripped=_stripped_kt
-        ).items():
+        for _t, _m, _ret in _facts["members"]:
             kotlin_member_raw.setdefault((_pkg, _t, _m), {})[_fp] = _ret
 
     # Keep only unique (package, symbol) owners so duplicate-named top-level
@@ -2898,24 +2957,41 @@ def _compute_degree_metrics(
 def _extract_corpus_type_shapes(
     all_files: List[str],
     file_map: Dict[str, str],
+    derived_facts: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Dict[str, List[str]]]:
-    """PASS 6: Two-pass type/interface shape extraction with cross-file inheritance."""
+    """PASS 6: Two-pass type/interface shape extraction with cross-file inheritance.
+
+    Per-file raw shapes/inheritance come from derived facts (cached
+    or computed here); both passes are then pure propagation over
+    those facts, identical to re-extracting with known shapes.
+    """
     type_shapes: Dict[str, Dict[str, List[str]]] = {}
     known_global_shapes: Dict[str, Set[str]] = {}
-    shape_candidate_files: List[str] = []
+    raw_by_file: Dict[str, Tuple[Dict[str, Set[str]], Dict[str, List[str]]]] = {}
 
     for fp in all_files:
-        shapes = _extract_type_shapes(file_map[fp])
-        if shapes:
-            shape_candidate_files.append(fp)
-            for sname, sprops in shapes.items():
-                if sname not in known_global_shapes:
-                    known_global_shapes[sname] = set(sprops)
-                else:
-                    known_global_shapes[sname].update(sprops)
+        facts = (derived_facts or {}).get(fp)
+        if facts is None:
+            facts = derived_file_facts(file_map[fp], fp)
+        raw = {
+            name: set(props)
+            for name, props in (facts.get("type_shapes") or {}).items()
+        }
+        if not raw:
+            continue
+        inheritance = {
+            name: list(parents)
+            for name, parents in (facts.get("type_inheritance") or {}).items()
+        }
+        raw_by_file[fp] = (raw, inheritance)
+        for sname, sprops in _propagate_type_shapes(raw, inheritance).items():
+            if sname not in known_global_shapes:
+                known_global_shapes[sname] = set(sprops)
+            else:
+                known_global_shapes[sname].update(sprops)
 
-    for fp in shape_candidate_files:
-        shapes = _extract_type_shapes(file_map[fp], known_shapes=known_global_shapes)
+    for fp, (raw, inheritance) in raw_by_file.items():
+        shapes = _propagate_type_shapes(raw, inheritance, known_global_shapes)
         if shapes:
             type_shapes[fp] = {
                 name: sorted(props) for name, props in shapes.items()
@@ -3117,11 +3193,18 @@ def build_shared_graph(
                 seen_excluded.add(ex_fp)
     all_files_set = set(all_files)
 
+    derived_facts = {
+        fp: record["derived_facts"]
+        for fp, record in (_file_snapshot or {}).items()
+        if isinstance(record, dict)
+        and isinstance(record.get("derived_facts"), dict)
+    }
     kotlin_index = _build_kotlin_index(
         all_files,
         file_map,
         scan_root_norm=scan_root_norm,
         ignore_dirs=ignore_dirs,
+        derived_facts=derived_facts,
     )
     rust_index = _build_rust_index(all_files, file_map)
 
@@ -3198,7 +3281,7 @@ def build_shared_graph(
         if _hits:
             node_metadata[fp]["config_referenced_by"] = _hits
     boundaries, file_to_boundary = _detect_boundaries(all_files, scan_root)
-    type_shapes = _extract_corpus_type_shapes(all_files, file_map)
+    type_shapes = _extract_corpus_type_shapes(all_files, file_map, derived_facts)
 
     result = {
         "schema_version": SCHEMA_VERSION,
