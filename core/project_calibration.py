@@ -1013,13 +1013,18 @@ def suggest_calibration_candidates(
         # look stale: the files it matches were removed by the rule
         # itself. The graph already carries that audit.
         graph_cal = shared_graph.get("calibration") or {}
-        if graph_cal.get("valid") and "stale_rules" in graph_cal:
+        if (
+            graph_cal.get("valid")
+            and "stale_rules" in graph_cal
+            and graph_cal.get("digest") == cal_state.get("digest")
+        ):
             stale_rules = graph_cal["stale_rules"]
         else:
-            audit = audit_calibration_rules(
-                config, rel_paths, scan_root=root_abs
-            )
-            stale_rules = audit["stale_rules"]
+            # No trustworthy pre-exclude audit (graph built without
+            # calibration, or calibration changed since the graph
+            # was built): offer no prune rather than audit the
+            # post-exclude universe and resurrect the false stale.
+            stale_rules = []
         for stale in stale_rules:
             label = stale.get("pattern") or stale.get("file_pattern") or stale.get("prefix") or ""
             _add_candidate(
