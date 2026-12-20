@@ -275,8 +275,10 @@ class GraphCacheParseItemsB0Tests(unittest.TestCase):
 
     def test_signature_mismatch_rebuilds_before_return(self):
         # Second layer: even a record whose integrity hash was
-        # recomputed after tampering cannot survive a hit whose
-        # graph signature no longer matches the stored one.
+        # recomputed after tampering cannot survive a pure hit whose
+        # graph signature no longer matches the stored one. (On a
+        # partial run no signature comparison exists; that residue
+        # is documented in _record_integrity_hash.)
         with tempfile.TemporaryDirectory() as tmp:
             root = os.path.join(tmp, "repo")
             cache_dir = os.path.join(tmp, "cache")

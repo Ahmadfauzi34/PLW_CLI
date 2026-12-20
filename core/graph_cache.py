@@ -357,7 +357,13 @@ def _record_integrity_hash(record: Dict[str, Any]) -> str:
     partially corrupted parse_items through for one wrong graph.
     This hash makes any later edit to content, imports, or
     parse_items detectable at load, in hit and partial runs alike,
-    without re-parsing (which would erase the B0 saving).
+    without re-parsing (which would erase the B0 saving). Residue,
+    stated plainly: an editor who recomputes this hash after
+    tampering is only caught by the signature check on a pure hit;
+    on a partial run the signature legitimately changes, so no
+    comparison exists. That editor is outside the stated threat
+    model (owner-only cache; corruption and writer bugs do not
+    recompute hashes).
     """
     payload = json.dumps(
         {
