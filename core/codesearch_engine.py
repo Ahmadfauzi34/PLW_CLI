@@ -1253,11 +1253,11 @@ def run_batch_query(
 #             both are qualified with different qualifiers — only
 #             the trailing name matched, so the edge may land on a
 #             different symbol that shares the name.
-# Certainty: `certain` only for a node reached solely through
-# single_definition edges (no qualifier problem anywhere on its
-# impact path). A node reached through any qualified or name_only
-# edge is `potential`, not certain impact, and potential
-# propagates to everything reached through it. Caller names that
+# Certainty: `certain` for a node with an all-single_definition
+# path to the query within the depth bound over observed edges
+# (formal check 2026-12-22 — certainty is path existence, not
+# certainty of the shortest discovery path; node depth stays the
+# shortest discovery distance). Otherwise `potential`. Caller names that
 # are generic/short or framework lifecycle names (onCreate and
 # kin) are not expanded (their caller lists are name collisions,
 # not impact); the skipped names are declared. Unknown enclosing
@@ -1265,7 +1265,7 @@ def run_batch_query(
 #
 # Visit semantics reconcile: `edges` carries exactly one edge per
 # discovered node (the edge that discovered it, replaced if a
-# same-level certain parent upgrades a potential discovery), so
+# certain upgrade — same-level or deeper certain path — applies), so
 # counts_by_resolution sums to the node count and total =
 # certain + potential. Edges observed during expansion that add
 # no node — to an already-visited name (cycle/collision) or from
@@ -1540,6 +1540,8 @@ def run_affected(
         if edge["resolution"] == "single_definition" \
                 and edge["from"] not in ("", "-"):
             certain_callers.setdefault(edge["to"], []).append(edge)
+    for target_edges in certain_callers.values():
+        target_edges.sort(key=_affected_edge_sort_key)
     certain_path: Dict[str, List[str]] = {query: [query]}
     certain_via: Dict[str, Dict[str, Any]] = {}
     certain_frontier = [query]
@@ -1569,6 +1571,16 @@ def run_affected(
             if node["symbol"] in visited:
                 visited[node["symbol"]] = (
                     visited[node["symbol"]][0], "certain")
+            idx = node_index.get(node["symbol"])
+            if idx is not None and edges[idx] is not via_edge:
+                if via_edge in observed_edges:
+                    observed_edges.remove(via_edge)
+                observed_edges.append(
+                    {**edges[idx],
+                     "observed_reason": "already_visited"})
+                edges[idx] = {
+                    k: v for k, v in via_edge.items()
+                    if k != "observed_reason"}
     counts_by_certainty = {"certain": 0, "potential": 0}
     for node in nodes:
         counts_by_certainty[node["certainty"]] += 1
