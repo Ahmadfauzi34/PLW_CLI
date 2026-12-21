@@ -137,6 +137,17 @@ class PolicyMatchingTests(unittest.TestCase):
         # signals. Every correlation type the producer emits
         # must carry a declared attention rule.
         from core.observation_schema import enrich_correlations
+        # Enumerate producer types from source so a fifth
+        # correlation type fails here instead of going silent.
+        import re
+        from pathlib import Path as _P
+        src = _P("core/kernel/inspection.py").read_text()
+        produced = set(re.findall(
+            r'correlations\.append\(\{\s*"type": "([a-z_]+)"', src))
+        self.assertEqual(produced, {
+            "boundary_isomorphism", "orphan_with_issues",
+            "entrypoint_hub", "reach_without_test_path",
+        })
         correlations = [
             {"type": "boundary_isomorphism", "file": "a.py",
              "file_b": "b.py", "boundary_a": "x", "boundary_b": "y"},
