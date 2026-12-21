@@ -127,17 +127,10 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
         is_entrypoint = meta.get("is_entrypoint", False)
         is_test = meta.get("is_test", False)
         shadow_of = meta.get("variant_shadow_of")
-        if shadow_of:
-            # G5b B1: build-variant shadow of a live file — not an orphan.
-            variant_shadows.append({"file": fp, "shadow_of": shadow_of})
-            continue
-
-        if fan_in == 0 and not is_entrypoint and not is_test:
+        def _record_secondary():
+            # Recorded regardless of primary class (formal check
+            # 2026-12-22: the shadow branch used to skip this).
             if meta.get("dynamic_import_referenced_by"):
-                # Recorded regardless of the class below: a
-                # public-surface or entrypoint-candidate file can
-                # also be a dynamic-import candidate, and that
-                # potential reference must stay readable.
                 dynamic_import_candidates.append({
                     "file": fp,
                     "status": "potential_unproven",
@@ -150,10 +143,6 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
                     "reasons": meta.get("dynamic_import_reasons", []),
                 })
             if meta.get("shell_dynamic_referenced_by"):
-                # Computed shell path (bash "$DIR/x.sh"): potential
-                # reference recorded regardless of class below,
-                # liveness unproven — same contract as dynamic
-                # import candidates.
                 shell_dynamic_candidates.append({
                     "file": fp,
                     "status": "potential_unproven",
@@ -165,6 +154,16 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
                     ],
                     "reasons": ["dynamic_shell_path"],
                 })
+
+        if shadow_of:
+            # G5b B1: build-variant shadow of a live file — not an orphan.
+            if fan_in == 0 and not is_entrypoint and not is_test:
+                _record_secondary()
+            variant_shadows.append({"file": fp, "shadow_of": shadow_of})
+            continue
+
+        if fan_in == 0 and not is_entrypoint and not is_test:
+            _record_secondary()
             if meta.get("variant_group_referenced_by"):
                 # Variant group referenced, per-variant liveness
                 # unproven: not an orphan finding, and not clean-live

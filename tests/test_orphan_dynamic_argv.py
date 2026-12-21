@@ -89,6 +89,31 @@ class DynamicImportBasenameTests(unittest.TestCase):
         )
 
 
+class ShadowSecondaryRecordingTests(unittest.TestCase):
+    def test_shadow_still_records_dynamic_candidate(self):
+        # Formal check 2026-12-22: secondary dynamic/shell
+        # candidates are recorded regardless of primary class;
+        # the variant-shadow branch used to skip recording.
+        out = analyze_orphan({
+            "node_metadata": {"x.ts": {
+                "fan_in": 0, "is_entrypoint": False, "is_test": False,
+                "variant_shadow_of": "live.ts",
+                "dynamic_import_referenced_by": ["a.ts"],
+                "dynamic_import_candidates": ["a.ts"],
+                "shell_dynamic_referenced_by": ["a.sh"],
+                "shell_dynamic_candidates": ["a.sh"],
+            }},
+            "coverage": {},
+        })
+        self.assertEqual(
+            len(out["summary"]["variant_shadow_suppressed"]), 1)
+        self.assertEqual(
+            len(out["summary"]["dynamic_import_candidates"]), 1)
+        self.assertEqual(
+            len(out["summary"]["shell_dynamic_candidates"]), 1)
+        self.assertEqual(out["findings"], [])
+
+
 class CliEntrypointCandidateTests(unittest.TestCase):
     def test_argv_top_level_with_usage(self):
         self.assertEqual(
