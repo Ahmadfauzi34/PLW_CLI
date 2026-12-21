@@ -131,6 +131,33 @@ class PolicyMatchingTests(unittest.TestCase):
             item["attention"]["reasons"],
         )
 
+    def test_correlation_types_all_classified(self):
+        # Formal check 2026-12-22: orphan_with_issues fell to
+        # unclassified none, quieter than its constituent
+        # signals. Every correlation type the producer emits
+        # must carry a declared attention rule.
+        from core.observation_schema import enrich_correlations
+        correlations = [
+            {"type": "boundary_isomorphism", "file": "a.py",
+             "file_b": "b.py", "boundary_a": "x", "boundary_b": "y"},
+            {"type": "orphan_with_issues", "file": "a.py"},
+            {"type": "entrypoint_hub", "file": "a.py", "fan_in": 3,
+             "is_entrypoint": True},
+            {"type": "reach_without_test_path", "file": "a.py",
+             "fan_in": 3, "is_entrypoint": True},
+        ]
+        out = enrich_correlations(correlations, _graph([]))
+        for item in out:
+            reasons = item["attention"]["reasons"]
+            self.assertFalse(
+                any(r.startswith("unclassified_observation")
+                    for r in reasons),
+                f"{item['type']} unclassified: {reasons}",
+            )
+        orphan = next(i for i in out
+                      if i["type"] == "orphan_with_issues")
+        self.assertEqual(orphan["attention"]["level"], "notable")
+
     def test_testless_component_size_gate(self):
         def enrich(source_count):
             return enrich_findings(
