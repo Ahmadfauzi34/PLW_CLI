@@ -1295,7 +1295,10 @@ AFFECTED_AUTHORITY = (
     "symbol; a node marked potential was reached through a "
     "qualified edge (receiver type unproven) or a name_only edge "
     "and may be a different symbol sharing the name; certain is "
-    "only a node reached solely through single_definition edges; "
+    "a node with an all-single_definition path to the query "
+    "within the depth bound over observed edges (node depth is "
+    "the shortest discovery distance, which may be shorter "
+    "than its certain path); "
     "edges in observed_edges_no_node were seen during expansion "
     "but added no node (already-visited name or unknown caller) "
     "and are not counted in the totals; generic and framework "
@@ -1524,6 +1527,48 @@ def run_affected(
         frontier = next_frontier
         if truncated:
             break
+    # Certainty is existence of an all-single-definition path
+    # within depth, not certainty of the shortest discovery path
+    # (formal check 2026-12-22: a deeper certain rediscovery did
+    # not upgrade a potential node, and descendants inherited the
+    # stale label). Second BFS over the certain edges actually
+    # observed (node + observed edges); generic-skipped and
+    # cap-truncated branches were never observed, so a certain
+    # path through them remains unclaimed, as declared.
+    certain_callers: Dict[str, List[Dict[str, Any]]] = {}
+    for edge in edges + observed_edges:
+        if edge["resolution"] == "single_definition" \
+                and edge["from"] not in ("", "-"):
+            certain_callers.setdefault(edge["to"], []).append(edge)
+    certain_path: Dict[str, List[str]] = {query: [query]}
+    certain_via: Dict[str, Dict[str, Any]] = {}
+    certain_frontier = [query]
+    for _level in range(1, depth + 1):
+        next_certain: List[str] = []
+        for target in certain_frontier:
+            for edge in certain_callers.get(target, []):
+                caller = edge["from"]
+                if caller in certain_path:
+                    continue
+                certain_path[caller] = certain_path[target] + [caller]
+                certain_via[caller] = edge
+                next_certain.append(caller)
+        certain_frontier = next_certain
+        if not certain_frontier:
+            break
+    for node in nodes:
+        if node["certainty"] == "potential" \
+                and node["symbol"] in certain_path:
+            via_edge = certain_via[node["symbol"]]
+            node["certainty"] = "certain"
+            node["via"] = via_edge["to"]
+            node["resolution"] = "single_definition"
+            node["path"] = via_edge.get("path")
+            node["line"] = via_edge.get("line")
+            node["impact_path"] = certain_path[node["symbol"]]
+            if node["symbol"] in visited:
+                visited[node["symbol"]] = (
+                    visited[node["symbol"]][0], "certain")
     counts_by_certainty = {"certain": 0, "potential": 0}
     for node in nodes:
         counts_by_certainty[node["certainty"]] += 1
