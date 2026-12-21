@@ -216,6 +216,12 @@ def _derive_attention(
         return "notable", ["reach_without_test_path"]
     if ftype == "testless_component":
         return "notable", ["testless_component_island"]
+    if ftype == "orphan_with_issues":
+        # Combination of two notable signals (orphan file + perf
+        # finding already notable/strong); formal check
+        # 2026-12-22 found it falling to unclassified none,
+        # quieter than either constituent signal.
+        return "notable", ["orphan_plus_perf_issue"]
     if ftype == "boundary_isomorphism":
         # Declared rule, not unclassified: the same shape crossing a
         # module boundary is a combination signal (duplicated
