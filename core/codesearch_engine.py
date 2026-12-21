@@ -1684,10 +1684,12 @@ PATH_AUTHORITY = (
     "edge (receiver type unproven) or a name_only edge and may "
     "land on a different symbol sharing the name; certain is "
     "only a path of single_definition edges; one shortest path "
-    "is returned and equal_length_alternatives counts the other "
-    "distinct equal-length symbol chains visible in the expanded "
-    "frontier (unexpanded generic/truncated branches may hide "
-    "more; longer paths are not counted); read the cited call "
+    "within the expanded frontier is returned (status states "
+    "the bound: unexpanded generic branches may hide a shorter "
+    "path, truncated branches may hide more) and "
+    "equal_length_alternatives counts the other distinct "
+    "equal-length symbol chains visible in the expanded "
+    "frontier (longer paths are not counted); read the cited call "
     "sites before claiming the chain"
 )
 
