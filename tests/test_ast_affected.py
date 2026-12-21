@@ -86,6 +86,20 @@ STUB_SOURCE = textwrap.dedent(
             {"path": "h.kt", "line": 75, "caller": "Shared",
              "callee": "ParentCertAlt", "text": "ParentCertAlt()"},
         ],
+        "deepTarget": [
+            {"path": "j.kt", "line": 100, "caller": "DeepX",
+             "callee": "nav.deepTarget", "text": "nav.deepTarget()"},
+            {"path": "j.kt", "line": 101, "caller": "DeepY",
+             "callee": "deepTarget", "text": "deepTarget()"},
+        ],
+        "DeepY": [
+            {"path": "k.kt", "line": 110, "caller": "DeepX",
+             "callee": "DeepY", "text": "DeepY()"},
+        ],
+        "DeepX": [
+            {"path": "l.kt", "line": 120, "caller": "DeepChild",
+             "callee": "DeepX", "text": "DeepX()"},
+        ],
         "lifeTarget": [
             {"path": "h.kt", "line": 80, "caller": "onCreate",
              "callee": "lifeTarget", "text": "lifeTarget()"},
@@ -102,7 +116,8 @@ STUB_SOURCE = textwrap.dedent(
     DEFS = {"target": 1, "Alpha": 2, "Beta": 1, "run": 1, "Gamma": 1,
             "orderTarget": 1, "ParentPot": 1, "ParentCert": 1,
             "ParentCertAlt": 1, "tieTarget": 1, "Shared": 1,
-            "lifeTarget": 1, "onCreate": 5}
+            "lifeTarget": 1, "onCreate": 5, "deepTarget": 1,
+            "DeepX": 1, "DeepY": 1, "DeepChild": 1}
     if "--callers" in args:
         names = args[args.index("--callers") + 1].split(",")
         rows = [dict(r) for n in names for r in CALLS.get(n, [])]
@@ -357,6 +372,19 @@ class AffectedTestCase(unittest.TestCase):
         self.assertEqual(
             sum(eng["counts_by_resolution"].values()),
             len(eng["nodes"]))
+
+    def test_deeper_certain_path_upgrades(self):
+        # Formal check 2026-12-22: DeepX is potential at depth 1
+        # but has an all-single-definition path DeepX->DeepY->
+        # deepTarget within depth; DeepChild inherits through it.
+        out = self.affected(query="deepTarget", depth=3)
+        nodes = {n["symbol"]: n
+                 for n in out["engine_result"]["nodes"]}
+        self.assertEqual(nodes["DeepX"]["certainty"], "certain")
+        self.assertEqual(nodes["DeepX"]["depth"], 1)
+        self.assertEqual(nodes["DeepX"]["impact_path"],
+                         ["deepTarget", "DeepY", "DeepX"])
+        self.assertEqual(nodes["DeepChild"]["certainty"], "certain")
 
     def test_ast_help_teaches_affected(self):
         import io
