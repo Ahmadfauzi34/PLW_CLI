@@ -571,7 +571,8 @@ def audit_calibration_rules(
     by at least one rule in the section (union over rules, so
     overlapping patterns never double-count a file);
     ``import_aliases`` counts aliases whose target exists, since an
-    alias has no file pattern of its own.
+    alias has no file pattern of its own; ``ignore_dirs`` counts
+    declared names found as directories under scan_root.
     """
     stale_rules: List[Dict[str, Any]] = []
     match_counts: Dict[str, int] = {}
@@ -638,9 +639,9 @@ def audit_calibration_rules(
         found_dirs: Set[str] = set()
         for _dirpath, dirnames, _filenames in os.walk(
                 os.path.abspath(scan_root or ".")):
+            found_dirs.update(wanted.intersection(dirnames))
             dirnames[:] = [d for d in dirnames
                            if d not in (".git", "node_modules")]
-            found_dirs.update(wanted.intersection(dirnames))
             if found_dirs >= wanted:
                 break
         for name in ignore_names:
@@ -689,7 +690,8 @@ def audit_calibration_rules(
         "matched_files_semantics": (
             "distinct source files matched by at least one rule in "
             "the section (union over rules); import_aliases counts "
-            "aliases whose target exists"
+            "aliases whose target exists; ignore_dirs counts "
+            "declared names found as directories"
         ),
         "stale_rules": stale_rules,
         "stale_count": len(stale_rules),

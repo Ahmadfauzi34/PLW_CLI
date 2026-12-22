@@ -333,6 +333,22 @@ class PolicyAuditTests(unittest.TestCase):
             self.assertEqual(pruned["ignore_dirs"], ["vendor"])
             self.assertEqual(len(removed), 1)
 
+    def test_declared_node_modules_present_not_stale(self):
+        # Independent review PR #84: match before pruning the
+        # descent, else declared node_modules/.git read absent.
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "node_modules").mkdir()
+            Path(tmp, ".git").mkdir()
+            config = validate_calibration_payload(
+                {"ignore_dirs": ["node_modules", ".git", "gone"]})
+            audit = audit_calibration_rules(
+                config, ["src/a.py"], scan_root=tmp)
+            stale = [s["pattern"] for s in audit["stale_rules"]
+                     if s["section"] == "ignore_dirs"]
+            self.assertEqual(stale, ["gone"])
+            self.assertEqual(
+                audit["matched_files"]["ignore_dirs"], 2)
+
     def test_prune_removes_dead_policy_rule(self):
         pruned, removed = prune_stale_rules(
             self._config(), ["src/a.py", "src/b.py"], scan_root="."
