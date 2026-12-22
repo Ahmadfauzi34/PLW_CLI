@@ -142,8 +142,10 @@ class PolicyMatchingTests(unittest.TestCase):
         import re
         from pathlib import Path as _P
         src = _P("core/kernel/inspection.py").read_text()
+        region = src[src.index(
+            "def _detect_cross_analyzer_correlations"):]
         produced = set(re.findall(
-            r'correlations\.append\(\{\s*"type": "([a-z_]+)"', src))
+            r'''["']type["']\s*:\s*["']([a-z_]+)["']''', region))
         self.assertEqual(produced, {
             "boundary_isomorphism", "orphan_with_issues",
             "entrypoint_hub", "reach_without_test_path",
