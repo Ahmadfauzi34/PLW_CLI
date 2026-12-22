@@ -1684,10 +1684,12 @@ PATH_AUTHORITY = (
     "edge (receiver type unproven) or a name_only edge and may "
     "land on a different symbol sharing the name; certain is "
     "only a path of single_definition edges; one shortest path "
-    "is returned and equal_length_alternatives counts the other "
-    "distinct equal-length symbol chains visible in the expanded "
-    "frontier (unexpanded generic/truncated branches may hide "
-    "more; longer paths are not counted); read the cited call "
+    "within the expanded frontier is returned (status states "
+    "the bound: unexpanded generic branches may hide a shorter "
+    "path, truncated branches may hide more) and "
+    "equal_length_alternatives counts the other distinct "
+    "equal-length symbol chains visible in the expanded "
+    "frontier (longer paths are not counted); read the cited call "
     "sites before claiming the chain"
 )
 
@@ -1736,6 +1738,7 @@ def run_path(
     shortest_parents: Dict[str, set] = {target: set()}
     frontier: List[str] = [target]
     skipped_generic: List[str] = []
+    skipped_generic_depths: Dict[str, int] = {}
     unknown_caller_sites = 0
     expanded_nodes = 0
     truncated = False
@@ -1750,6 +1753,7 @@ def run_path(
             if name != target and _is_generic_expansion_name(name):
                 if name not in skipped_generic:
                     skipped_generic.append(name)
+                    skipped_generic_depths[name] = visited[name][0]
             else:
                 expandable.append(name)
         if not expandable:
@@ -1862,8 +1866,17 @@ def run_path(
         else:
             total_chains = shortest_chains[found]
         equal_length_alternatives = max(0, total_chains - 1)
+    # Formal check 2026-12-22: an unexpanded generic branch
+    # shallower than the found chain may hide a shorter path,
+    # not only equal-length alternatives.
+    generic_may_hide_shorter = bool(
+        found and skipped_generic_depths
+        and min(skipped_generic_depths.values())
+        < visited[found][0])
     if found and truncated:
         status = "shortest_found_within_expansion_cap"
+    elif generic_may_hide_shorter:
+        status = "shortest_found_within_expanded_frontier"
     elif found:
         status = "shortest_found"
     elif truncated:
@@ -1927,6 +1940,10 @@ def run_path(
     out["authority_note"] = (
         PATH_AUTHORITY
         + ("; " + PATH_TRUNCATED_AUTHORITY if truncated else "")
+        + ("; unexpanded generic branches shallower than the "
+           "returned chain may hide a shorter path, so shortest "
+           "is claimed only within the expanded frontier"
+           if generic_may_hide_shorter else "")
         + " " + AUTHORITY_NOTE)
     if not found:
         out["fallback_hint"] = (

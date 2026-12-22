@@ -187,7 +187,12 @@ class PathTestCase(unittest.TestCase):
         self.assertIn("not produced",
                       eng["edge_kind_coverage"]["inherits"])
         self.assertIn("elapsed_ms", eng)
-        self.assertEqual(eng["status"], "shortest_found")
+        # Formal check 2026-12-22: generic `run` skipped at
+        # depth 1 may hide a shorter chain, so shortest is
+        # claimed only within the expanded frontier.
+        self.assertEqual(
+            eng["status"],
+            "shortest_found_within_expanded_frontier")
         self.assertEqual(eng["equal_length_alternatives"], 0)
 
     def test_certain_chain(self):
