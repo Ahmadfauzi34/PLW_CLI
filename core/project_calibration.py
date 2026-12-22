@@ -628,6 +628,30 @@ def audit_calibration_rules(
             })
     match_counts["policy_rules"] = len(policy_matched_files)
 
+    # ignore_dirs audit (formal check 2026-12-23): rel_paths
+    # already excludes ignored dirs, so existence is checked
+    # on the filesystem. Bounded walk, early exit when every
+    # declared name is found; .git internals never count.
+    ignore_names = [str(n) for n in config.get("ignore_dirs", []) or []]
+    if ignore_names:
+        wanted = set(ignore_names)
+        found_dirs: Set[str] = set()
+        for _dirpath, dirnames, _filenames in os.walk(
+                os.path.abspath(scan_root or ".")):
+            dirnames[:] = [d for d in dirnames
+                           if d not in (".git", "node_modules")]
+            found_dirs.update(wanted.intersection(dirnames))
+            if found_dirs >= wanted:
+                break
+        for name in ignore_names:
+            if name not in found_dirs:
+                stale_rules.append({
+                    "section": "ignore_dirs",
+                    "pattern": name,
+                    "reason": "ignore_dir_absent",
+                })
+        match_counts["ignore_dirs"] = len(found_dirs)
+
     alias_matched = 0
     for item in config.get("import_aliases", []) or []:
         if _alias_target_exists(scan_root, item["target"], rel_paths):
@@ -705,6 +729,12 @@ def prune_stale_rules(
         drop = stale_by_section.get(sec, set())
         if drop:
             updated[sec] = [r for r in updated.get(sec, []) if (r["pattern"],) not in drop]
+    if "ignore_dirs" in stale_by_section:
+        drop_ignore = {k[0] for k in stale_by_section["ignore_dirs"]}
+        updated["ignore_dirs"] = [
+            n for n in updated.get("ignore_dirs", [])
+            if n not in drop_ignore
+        ]
     if "suppress_findings" in stale_by_section:
         drop_sup = stale_by_section["suppress_findings"]
         updated["suppress_findings"] = [

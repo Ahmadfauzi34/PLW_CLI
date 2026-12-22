@@ -314,6 +314,25 @@ class PolicyAuditTests(unittest.TestCase):
             "distinct source files", audit["matched_files_semantics"]
         )
 
+    def test_dead_ignore_dir_is_stale_and_pruned(self):
+        # Formal check 2026-12-23: ignore_dirs was counted but
+        # never audited; a renamed directory left a dead rule.
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "vendor").mkdir()
+            config = validate_calibration_payload(
+                {"ignore_dirs": ["vendor", "gone-dir"]})
+            audit = audit_calibration_rules(
+                config, ["src/a.py"], scan_root=tmp)
+            stale = [s for s in audit["stale_rules"]
+                     if s["section"] == "ignore_dirs"]
+            self.assertEqual(len(stale), 1)
+            self.assertEqual(stale[0]["pattern"], "gone-dir")
+            self.assertEqual(stale[0]["reason"], "ignore_dir_absent")
+            pruned, removed = prune_stale_rules(
+                config, ["src/a.py"], scan_root=tmp)
+            self.assertEqual(pruned["ignore_dirs"], ["vendor"])
+            self.assertEqual(len(removed), 1)
+
     def test_prune_removes_dead_policy_rule(self):
         pruned, removed = prune_stale_rules(
             self._config(), ["src/a.py", "src/b.py"], scan_root="."
