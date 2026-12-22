@@ -128,7 +128,8 @@ def analyze_orphan(shared_graph: Dict[str, Any]) -> Dict[str, Any]:
         is_test = meta.get("is_test", False)
         shadow_of = meta.get("variant_shadow_of")
         def _record_secondary():
-            # Recorded regardless of primary class (formal check
+            # Recorded regardless of primary class within the
+            # fan_in/entrypoint/test gate (formal check
             # 2026-12-22: the shadow branch used to skip this).
             if meta.get("dynamic_import_referenced_by"):
                 dynamic_import_candidates.append({

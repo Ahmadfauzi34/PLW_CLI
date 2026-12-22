@@ -1869,10 +1869,18 @@ def run_path(
     # Formal check 2026-12-22: an unexpanded generic branch
     # shallower than the found chain may hide a shorter path,
     # not only equal-length alternatives.
+    # Independent review 2026-12-22: generic at depth found-1
+    # can only hide an equal-length alternative; shorter needs
+    # depth <= found-2. Not-found with generic skips may hide
+    # the path itself.
     generic_may_hide_shorter = bool(
         found and skipped_generic_depths
         and min(skipped_generic_depths.values())
-        < visited[found][0])
+        <= visited[found][0] - 2)
+    generic_may_hide_equal = bool(
+        found and skipped_generic_depths
+        and min(skipped_generic_depths.values())
+        == visited[found][0] - 1)
     if found and truncated:
         status = "shortest_found_within_expansion_cap"
     elif generic_may_hide_shorter:
@@ -1881,6 +1889,8 @@ def run_path(
         status = "shortest_found"
     elif truncated:
         status = "not_found_within_expansion_cap"
+    elif skipped_generic:
+        status = "not_found_within_expanded_frontier"
     else:
         status = "not_found_within_bounds"
     if found:
@@ -1944,12 +1954,19 @@ def run_path(
            "returned chain may hide a shorter path, so shortest "
            "is claimed only within the expanded frontier"
            if generic_may_hide_shorter else "")
+        + ("; unexpanded generic branches may hide an "
+           "equal-length alternative chain"
+           if generic_may_hide_equal else "")
         + " " + AUTHORITY_NOTE)
     if not found:
         out["fallback_hint"] = (
             f"No call path {source} -> {target} within depth "
             f"{depth} and expansion cap {cap}"
             + (" (truncated)" if truncated else "")
+            + (f"; generic branches not expanded "
+               f"({', '.join(skipped_generic)}) may hide the "
+               f"path itself"
+               if skipped_generic else "")
             + "; that bounds the search, it does not prove no "
             "relation — method references/callbacks leave no call "
             f"edge; check occurrences with: plw ast callers {target}"

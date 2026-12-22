@@ -233,6 +233,21 @@ class PathTestCase(unittest.TestCase):
         eng = out["engine_result"]
         self.assertFalse(eng["found"])
         self.assertEqual(eng["skipped_generic_expansion"], ["run"])
+        # Independent review 2026-12-22: not-found must declare
+        # the generic skip may hide the path itself.
+        self.assertEqual(
+            eng["status"], "not_found_within_expanded_frontier")
+        self.assertIn("may hide the path itself",
+                      out["fallback_hint"])
+
+    def test_generic_at_found_minus_one_only_hides_equal(self):
+        # Origin found at depth 2; generic run skipped at
+        # depth 1 can only hide an equal-length alternative.
+        out = self.path("Origin", "target")
+        eng = out["engine_result"]
+        self.assertEqual(eng["status"], "shortest_found")
+        self.assertIn("equal-length alternative",
+                      out["authority_note"])
 
     def test_cap_truncates_and_declares(self):
         out = self.path("Gamma", "target", limit=1)
