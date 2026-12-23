@@ -893,5 +893,24 @@ class CliErgonomicsTests(ArchitectureBaselineCase):
         self.assertFalse((repo_root / "runtime_overlay").exists())
         self.assertTrue((repo_root / "docs" / "capsule-provenance.md").is_file())
 
+class ReceiptGraphBindingTests(unittest.TestCase):
+    def test_unverifiable_current_signature_rejected(self):
+        # Formal check 2026-12-23: unknown current signature
+        # silently accepted a possibly-stale receipt.
+        from unittest.mock import patch
+        from core.cli import common
+        from core.kernel import receipts as R
+        receipt = R._task_receipt(
+            "orient", "fix bug", "/tmp",
+            graph_signature="sha256:" + "a" * 64,
+            result_digest="sha256:" + "b" * 64)
+        with patch.object(common.hott_kernel,
+                          "_current_graph_signature",
+                          return_value=None):
+            err = common._validate_task_receipt(
+                "resolve-target", "fix bug", "/tmp", receipt)
+        self.assertIn("unverifiable", err)
+
+
 if __name__ == "__main__":
     unittest.main()

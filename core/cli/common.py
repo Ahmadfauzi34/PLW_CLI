@@ -203,7 +203,14 @@ def _validate_task_receipt(stage, task, scan_root, receipt):
         if not isinstance(prev_graph_sig, str) or not prev_graph_sig.startswith("sha256:"):
             return "receipt is missing a valid graph_signature binding for target repository"
         current_graph_sig = hott_kernel._current_graph_signature(scan_root)
-        if current_graph_sig is not None and prev_graph_sig != current_graph_sig:
+        if current_graph_sig is None:
+            # Formal check 2026-12-23: binding fail-open exactly
+            # when verification cannot run. Fail closed.
+            return (
+                "receipt graph_signature is unverifiable: current "
+                "graph signature unavailable for %s" % scan_root
+            )
+        if prev_graph_sig != current_graph_sig:
             return "receipt graph_signature %s is stale; repository changed to %s since stage %s" % (
                 prev_graph_sig[:19], current_graph_sig[:19], prev_stage,
             )
